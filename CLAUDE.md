@@ -187,11 +187,12 @@ plaintext (N bytes)
     │       Buckets: [256, 512, 1024, 2048, 4096], or next 4096 multiple
     │
     ├── slot_seed = HMAC-SHA256(session_key, be64(slot_ts))
-    ├── aead_key  = HKDF-Expand(slot_seed, "babel-aead-key", 32)
+    ├── aead_key  = HKDF-Expand(slot_seed, "babel-aead-key-" || algo, 32)
     ├── nonce     = os.urandom(12)                 ← per-message random nonce
     ├── header    = VERSION(1=0x02) || slot_ts(8) || algo(1) || nonce(12)
     │
-    └── ct = AEAD(aead_key).encrypt(nonce, inner, aad=header)
+    └── ct = AEAD(aead_key).encrypt(nonce, inner, aad=header || sender_pub)
+                                      (sender_pub = sender's pubkey, NOT sent)
 
     packet = header(22) || ct+tag   (tag = 16 bytes)
 ```
@@ -204,7 +205,7 @@ plaintext (N bytes)
 
 **Algorithm byte**: 0x00 = ChaCha20-Poly1305, 0x01 = AES-GCM-SIV. The receiver reads it to pick the AEAD (cross-algorithm compatibility). It is authenticated because the whole header is the AEAD associated data.
 
-**Header binding (AAD)**: the 22-byte cleartext header (version, slot_ts, algo, nonce) is passed as associated data, so tampering with any of it fails the tag — no malleable cleartext fields.
+**Header + sender binding (AAD)**: the AEAD associated data is the 22-byte cleartext header (version, slot_ts, algo, nonce) **plus the sender's 32-byte X25519 public key** — authenticated but NOT transmitted (the receiver reconstructs it from the peer key it already holds). Tampering with any header field fails the tag (no malleable cleartext fields), and because the session key is symmetric, binding the sender's identity stops a captured packet from being reflected back to its own sender and accepted as the peer's.
 
 **Message padding / length**: the original length is a 4-byte big-endian prefix INSIDE the AEAD plaintext (authenticated), then padded to a fixed bucket with `os.urandom`. After verifying the tag, the receiver reads LENGTH and strips the padding. The adversary sees only the bucket size. `pad=False` disables padding.
 
@@ -217,10 +218,10 @@ packet = VERSION(1) || slot_ts(8) || algo(1) || nonce(12) || ct+tag
     ├── parse slot_ts, algo, nonce;  header = packet[0:22]
     │
     ├── slot_seed = HMAC-SHA256(session_key, be64(slot_ts))
-    ├── aead_key  = HKDF-Expand(slot_seed, "babel-aead-key", 32)
+    ├── aead_key  = HKDF-Expand(slot_seed, "babel-aead-key-" || algo, 32)
     │
-    ├── inner = AEAD(aead_key).decrypt(nonce, ct, aad=header)   → InvalidTag ⇒ None
-    │       (verifies wrong key / wrong slot / tamper in ONE step)
+    ├── inner = AEAD(aead_key).decrypt(nonce, ct, aad=header || peer_pub) → InvalidTag ⇒ None
+    │       (peer_pub = EXPECTED sender; wrong key/slot/tamper/reflection ⇒ fail)
     │
     ├── LENGTH = be32(inner[:4]);  plaintext = inner[4:4+LENGTH]
     │
@@ -299,7 +300,7 @@ DECODE (Bob):
 |----------|--------|-----------|-------|
 | **Confidentiality** | STRONG | AEAD (AES-GCM-SIV / ChaCha20-Poly1305), keyed per slot | Computational security (32-byte seed), NOT a one-time pad. Rests on the AEAD plus the ECDH/HKDF key hierarchy. |
 | **Integrity** | STRONG | AEAD tag (Poly1305 / GCM) over header-bound AAD | Tampering with the ciphertext OR any cleartext header field (version, slot_ts, algo, nonce) fails the tag. Verified before any plaintext is returned. |
-| **Authentication** | IMPLICIT + MITM CHECK | Only a holder of the shared key produces a valid AEAD tag; a safety number authenticates the key exchange | No per-message sender auth (either party can encrypt — fine for two-party). The out-of-band safety number detects a MITM on the one-time public-key swap. |
+| **Authentication** | IMPLICIT + DIRECTION BINDING + MITM CHECK | Only a holder of the shared key produces a valid AEAD tag; the sender's public key is bound into the AAD; a safety number authenticates the key exchange | No per-message sender signature (either party can encrypt — fine for two-party), but the sender's identity is in the AAD, so a captured packet cannot be reflected back to its own sender and accepted as the peer's. The out-of-band safety number detects a MITM on the one-time public-key swap. |
 | **Forward secrecy** | ABSENT (key separation only) | HKDF hierarchy: master → session → slot | This is key SEPARATION, not PFS. Keys are static (from a long-term ECDH secret); compromising master_key lets an adversary derive every past session/slot key and decrypt archived traffic. True PFS needs ephemeral keys deleted after use (a ratchet). See SECURITY_REVIEW.md. |
 | **Replay protection** | STRONG | Seen `(slot_ts, nonce)` tracking per peer | `core.py`: `Party.decrypt(seen_slots=set())`. `babel_oracle.py`: `decrypt_data(peer_name, replay_log)` persists seen `"slot_ts:nonce_hex"` keys per peer to `~/.babel-oracle/replay_log.json` with TTL auto-pruning. Multiple messages per slot are allowed (unique nonce each). |
 | **Non-attribution** | STRONG (offline) | Zero network traffic for keystream/AEAD | In offline mode, there is no observable network behavior linked to the protocol. The only signal is the ciphertext transmission itself. |
@@ -329,8 +330,9 @@ DECODE (Bob):
 | HIGH | **Replay protection** | DONE | Tracks seen `"slot_ts:nonce_hex"` tuples (new format) or `int(slot_ts)` (legacy). `core.py`: `Party.decrypt(seen_slots=set())`. `babel_oracle.py`: persists to `~/.babel-oracle/replay_log.json` with 24-hour auto-pruning via `load_replay_log()` / `save_replay_log()`. |
 | HIGH | **Key file encryption** | DONE | PBKDF2HMAC (SHA-256, 600K iterations) + AES-256-GCM. `encrypt_private_key()` / `decrypt_private_key()` in `babel_oracle.py`. Encrypted identity files use `{"version": 2, "encrypted": true, "private_enc": {salt, nonce, ciphertext}}`. Old plaintext files auto-detected and loaded without passphrase. |
 | HIGH | **Message padding** | DONE | `_pad_to_bucket()` pads the AEAD inner (length-prefixed plaintext) to bucket sizes `[256, 512, 1024, 2048, 4096]` with `os.urandom` fill; >4096 pads to the next 4096 multiple. The authenticated LENGTH prefix lets the receiver strip padding after the tag verifies. `pad=True` by default. |
-| HIGH | **AEAD migration** | DONE | Message encryption moved from XOR+HMAC to a standard AEAD (AES-GCM-SIV default / ChaCha20-Poly1305), keyed per slot via HKDF info `b"babel-aead-key"`, header bound as AAD. `aead_seal()`/`aead_open()` in BOTH `core.py` and `babel_oracle.py`. All legacy decrypt fallbacks removed. |
-| HIGH | **KEX authentication** | DONE | `safety_number(pub_a, pub_b)` — order-independent SHA-256 fingerprint of both public keys, compared out-of-band to detect a MITM on the one-time key swap. CLI: "Verify peer (safety number)". |
+| HIGH | **AEAD migration** | DONE | Message encryption moved from XOR+HMAC to a standard AEAD (AES-GCM-SIV default / ChaCha20-Poly1305), keyed per slot via HKDF (info `b"babel-aead-key-<algo>"`, separated per cipher), header+sender bound as AAD. `aead_seal()`/`aead_open()` in BOTH `core.py` and `babel_oracle.py`. All legacy decrypt fallbacks removed. |
+| HIGH | **KEX authentication** | DONE | `safety_number(pub_a, pub_b)` — order-independent 256-bit SHA-256 fingerprint of both public keys, compared out-of-band to detect a MITM on the one-time key swap. CLI: "Verify peer (safety number)". |
+| HIGH | **Reflection resistance** | DONE | The sender's X25519 public key is bound into the AEAD associated data (`AAD = header \|\| sender_pub`) but NOT transmitted — the receiver reconstructs the expected sender from the peer key. Under the symmetric session key this stops a captured packet being reflected back to its own sender. `aead_seal`/`aead_open`, `Party.encrypt`/`decrypt`, `encrypt_data`/`decrypt_data` + CLI, in BOTH files. Tested in `demo.py` Phase 3d2. |
 | MEDIUM | **Per-message nonce** | DONE | Each `encrypt()` generates a fresh 12-byte random nonce carried in the AEAD header (bound as AAD), so multiple messages in one slot never reuse key+nonce. Wire format: `version(1) \|\| slot_ts(8) \|\| algo(1) \|\| nonce(12) \|\| AEAD(ct+tag)`. |
 | MEDIUM | **Session expiry** | DONE | Configurable TTL via `~/.babel-oracle/config.json` (default: 86400s = 24h). `get_session_id(ttl)` derives session ID from `time() // ttl`. `check_session_expiry()` warns when session is about to rotate. Settings menu (option 8) allows changing TTL and OTP backend. `load_sessions()` / `save_sessions()` persist session state. |
 | LOW | **ChaCha20 keystream** | DONE | `ChaCha20_OTP` in `core.py` (HKDF-derived key/nonce, distinct info strings) powers the fast deterministic keystream for stats/addressing. Message encryption instead uses an AEAD; `ChaCha20-Poly1305` is the alternate AEAD, selectable via `Party(aead="chacha20-poly1305")` or the settings menu. Cross-algorithm decrypt auto-detects from the wire algo byte. |
@@ -453,7 +455,8 @@ class LorenzSHA:
 | Session key info | `b"session-key"` | core.py | HKDF-Expand info string |
 | ChaCha20 key info | `b"chacha20-key"` | core.py | HKDF-Expand info for ChaCha20 key derivation |
 | ChaCha20 nonce info | `b"chacha20-nonce"` | core.py | HKDF-Expand info for ChaCha20 nonce derivation |
-| AEAD key info | `b"babel-aead-key"` | core.py, babel_oracle.py | HKDF-Expand info for the per-slot AEAD key |
+| AEAD key info | `b"babel-aead-key-" + algo` | core.py, babel_oracle.py | HKDF-Expand info for the per-slot AEAD key (separated per cipher) |
+| Sender-identity AAD | sender's 32-byte X25519 public key | core.py, babel_oracle.py | Bound into the AEAD AAD (not transmitted) to defeat reflection |
 | Safety-number domain | `b"babel-safety-number-v1"` | core.py, babel_oracle.py | Domain separator for the MITM safety number |
 | Algo byte (ChaCha20-Poly1305) | `0x00` | core.py, babel_oracle.py | Wire-format AEAD algorithm identifier |
 | Algo byte (AES-GCM-SIV) | `0x01` | core.py, babel_oracle.py | Wire-format AEAD algorithm identifier (default) |
@@ -516,8 +519,11 @@ class LorenzSHA:
 [22:]      AEAD ciphertext   encrypt(inner) || 16-byte tag
 ```
 
-`header = packet[0:22]` is the AEAD associated data, so every cleartext field
-is authenticated. The AEAD plaintext ("inner") is:
+The AEAD associated data is `header || sender_pub` — the 22-byte cleartext header
+(`packet[0:22]`, so every cleartext field is authenticated) concatenated with the
+sender's 32-byte X25519 public key, which is authenticated but NOT transmitted
+(the receiver reconstructs it from the peer key, defeating reflection). The AEAD
+plaintext ("inner") is:
 ```
 [0:4]      LENGTH            4 bytes uint32 big-endian = original message size
 [4:4+N]    plaintext         N bytes

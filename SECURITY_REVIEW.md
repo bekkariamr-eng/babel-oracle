@@ -362,15 +362,20 @@ byte-for-byte parity between the two files). It found the real gaps in the surro
 - **FIXED — AEAD key not algorithm-bound (was MEDIUM).** Key now separated per cipher (above).
 - **FIXED — Crash path (was LOW).** `aead_open()` also catches `UnsupportedAlgorithm` (OpenSSL
   < 3.2 lacks AES-GCM-SIV) and returns `None` instead of raising.
+- **FIXED — Reflection / no direction binding (was MEDIUM, pre-existing).** The session key is
+  symmetric and the AAD carried no sender identity, so a captured A→B packet reflected back to A
+  used to decrypt and be accepted as if from B (A never logged it as a *decrypt*). The sealer's
+  X25519 public key is now bound into the AEAD associated data (`AAD = header || sender_pub`) but
+  is NOT transmitted — the receiver reconstructs the EXPECTED sender from the peer key it already
+  holds, so a reflected packet carries the wrong sender key and fails the tag. Plumbed through
+  `aead_seal`/`aead_open`, `Party.encrypt`/`decrypt` (own key / `_peer_public`), and
+  `encrypt_data`/`decrypt_data` + the CLI (`cmd_encrypt_message` binds the sender's key,
+  `cmd_decrypt_message` the peer's). Regression-tested in `demo.py` (Phase 3d2) and proven with a
+  red→green TDD check. The wire bytes are unchanged, and v2 was never released off this branch, so
+  this finalizes the v2 AAD rather than bumping the wire version.
 
 ### Remaining gaps (recommended follow-ups, NOT yet implemented)
 
-- **Reflection / no direction binding (MEDIUM, pre-existing).** The session key is symmetric and
-  the AAD carries no sender identity, so a captured A→B packet reflected back to A decrypts and is
-  accepted as if from B (A never logged it as a *decrypt*). Fix: bind the sender's public key (or
-  an ordered role label) into the AAD or the AEAD key derivation. This needs the public keys
-  plumbed into `encrypt_data`/`decrypt_data` (currently keyed on `session_key` only), so it is a
-  deliberate follow-up rather than part of this pass.
 - **ChaCha20-Poly1305 nonce cap (LOW).** Safe in practice (random 96-bit nonce under a per-60 s
   slot key → collision only near ~2³² msgs/slot), but document/enforce a per-slot cap or keep the
   misuse-resistant SIV default for bulk use.

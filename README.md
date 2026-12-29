@@ -60,7 +60,7 @@ python3 demo.py
 | Property | Mechanism |
 |----------|-----------|
 | Confidentiality | AEAD — AES-GCM-SIV (default) or ChaCha20-Poly1305 |
-| Integrity + authenticity | AEAD tag over the header-bound associated data |
+| Integrity + authenticity | AEAD tag over the AAD = header + sender's public key (binds origin, so a packet can't be reflected to its own sender) |
 | Key exchange | ECDH Curve25519 + out-of-band safety-number check (anti-MITM) |
 | Key separation | HKDF hierarchy (master → session → slot). **Not** forward secrecy: a compromised master key still exposes past traffic |
 | Polymorphism | Babel Index multi-collision (~11 variants per block) |

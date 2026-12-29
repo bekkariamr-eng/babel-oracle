@@ -148,9 +148,15 @@ def pad_plaintext(plaintext: bytes) -> bytes:
 
 
 def aead_seal(plaintext: bytes, session_key: bytes, slot_ts: int,
-              aead: str = DEFAULT_AEAD, pad: bool = True) -> bytes:
+              aead: str = DEFAULT_AEAD, pad: bool = True,
+              sender_pub: bytes = b"") -> bytes:
     """Encrypt-and-authenticate a message into a wire packet.
-    Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)."""
+    Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag).
+
+    AAD = header || sender_pub. The sender's X25519 public key is authenticated
+    but not transmitted (the receiver reconstructs it from the peer key it holds),
+    binding each packet to its originator so it cannot be reflected back to its
+    own sender under the symmetric session key."""
     algo_byte = _AEAD_NAME_TO_BYTE.get(aead, AEAD_AESGCMSIV)
     aead = _AEAD_BYTE_TO_NAME[algo_byte]
     inner = struct.pack(">I", len(plaintext)) + plaintext
@@ -163,13 +169,15 @@ def aead_seal(plaintext: bytes, session_key: bytes, slot_ts: int,
               + nonce)
     slot_seed = derive_slot_seed(session_key, slot_ts)
     key = derive_aead_key(slot_seed, aead)
-    ct = _aead_cipher(aead, key).encrypt(nonce, inner, header)
+    ct = _aead_cipher(aead, key).encrypt(nonce, inner, header + sender_pub)
     return header + ct
 
 
-def aead_open(packet: bytes, session_key: bytes):
+def aead_open(packet: bytes, session_key: bytes, sender_pub: bytes = b""):
     """Verify and decrypt a wire packet.
-    Returns (slot_ts, nonce, plaintext) or None on malformed/auth failure."""
+    Returns (slot_ts, nonce, plaintext) or None on malformed/auth failure.
+    sender_pub is the EXPECTED sender (the peer); it is bound into the AAD so a
+    packet reflected to its originator carries the wrong sender key and fails."""
     if len(packet) < _HEADER_LEN + _TAG_LEN:
         return None
     if packet[0] != PROTOCOL_VERSION:
@@ -185,7 +193,7 @@ def aead_open(packet: bytes, session_key: bytes):
     slot_seed = derive_slot_seed(session_key, slot_ts)
     key = derive_aead_key(slot_seed, aead)
     try:
-        inner = _aead_cipher(aead, key).decrypt(nonce, ct, header)
+        inner = _aead_cipher(aead, key).decrypt(nonce, ct, header + sender_pub)
     except (InvalidTag, UnsupportedAlgorithm):
         # Auth failure, or the platform's OpenSSL lacks this AEAD — reject.
         return None
@@ -424,17 +432,23 @@ def get_slot_timestamp() -> int:
     return int(time.time()) // 60 * 60
 
 def encrypt_data(plaintext: bytes, session_key: bytes, slot_ts: int,
-                 pad: bool = True, aead: str = DEFAULT_AEAD) -> bytes:
+                 pad: bool = True, aead: str = DEFAULT_AEAD,
+                 sender_pub: bytes = b"") -> bytes:
     """Authenticated-encrypt plaintext into a wire packet.
-    Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)."""
-    return aead_seal(plaintext, session_key, slot_ts, aead=aead, pad=pad)
+    Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag).
+    Pass sender_pub (the sender's public key) to bind sender identity into the
+    AAD and defeat reflection."""
+    return aead_seal(plaintext, session_key, slot_ts, aead=aead, pad=pad,
+                     sender_pub=sender_pub)
 
 
 def decrypt_data(packet: bytes, session_key: bytes,
-                 peer_name: str = None, replay_log: dict = None) -> Optional[bytes]:
+                 peer_name: str = None, replay_log: dict = None,
+                 sender_pub: bytes = b"") -> Optional[bytes]:
     """Verify-and-decrypt a wire packet. Returns plaintext, or None on auth
-    failure / replay. One format only — no legacy fallback."""
-    opened = aead_open(packet, session_key)
+    failure / replay. One format only — no legacy fallback. Pass sender_pub (the
+    EXPECTED sender = the peer's public key) to reject reflected packets."""
+    opened = aead_open(packet, session_key, sender_pub=sender_pub)
     if opened is None:
         return None
     slot_ts, nonce, plaintext = opened
@@ -653,7 +667,8 @@ def cmd_encrypt_message():
         padded_size = ((padded_size + 4095) // 4096) * 4096
 
     t0 = time.perf_counter()
-    packet = encrypt_data(plaintext, session_key, slot_ts, aead=aead)
+    packet = encrypt_data(plaintext, session_key, slot_ts, aead=aead,
+                          sender_pub=my_pub)
     elapsed = time.perf_counter() - t0
 
     encoded = base64.b64encode(packet).decode()
@@ -748,7 +763,8 @@ def cmd_decrypt_message():
 
     t0 = time.perf_counter()
     plaintext = decrypt_data(packet, session_key,
-                             peer_name=peer_name, replay_log=replay_log)
+                             peer_name=peer_name, replay_log=replay_log,
+                             sender_pub=peer_pub)
 
     # If current session key fails, try the previous session's key
     # (handles messages sent just before a TTL boundary)
@@ -756,7 +772,8 @@ def cmd_decrypt_message():
         prev_session_id = session_id - 1
         prev_session_key = derive_session(my_priv, peer_pub, prev_session_id)
         plaintext = decrypt_data(packet, prev_session_key,
-                                 peer_name=peer_name, replay_log=replay_log)
+                                 peer_name=peer_name, replay_log=replay_log,
+                                 sender_pub=peer_pub)
     elapsed = time.perf_counter() - t0
 
     if plaintext is None:
@@ -884,7 +901,7 @@ def cmd_demo():
     print(f"\n  Alice encrypts: \"{message.decode()}\"")
     print(f"  Original size: {len(message)} bytes")
     t0 = time.perf_counter()
-    packet = encrypt_data(message, sk_a, slot)
+    packet = encrypt_data(message, sk_a, slot, sender_pub=a_pub)
     t_enc = time.perf_counter() - t0
 
     # Show padding info
@@ -899,7 +916,7 @@ def cmd_demo():
 
     # Decrypt
     t0 = time.perf_counter()
-    recovered = decrypt_data(packet, sk_b)
+    recovered = decrypt_data(packet, sk_b, sender_pub=a_pub)
     t_dec = time.perf_counter() - t0
 
     assert recovered == message
@@ -910,15 +927,15 @@ def cmd_demo():
     # Tamper test
     tampered = bytearray(packet)
     tampered[20] ^= 0xFF
-    result = decrypt_data(bytes(tampered), sk_b)
+    result = decrypt_data(bytes(tampered), sk_b, sender_pub=a_pub)
     assert result is None
     print(f"\n  Tamper test: tampered ciphertext REJECTED (HMAC failed)")
 
     # Replay protection test
     replay_log = {}
-    r1 = decrypt_data(packet, sk_b, peer_name="alice", replay_log=replay_log)
+    r1 = decrypt_data(packet, sk_b, peer_name="alice", replay_log=replay_log, sender_pub=a_pub)
     assert r1 == message
-    r2 = decrypt_data(packet, sk_b, peer_name="alice", replay_log=replay_log)
+    r2 = decrypt_data(packet, sk_b, peer_name="alice", replay_log=replay_log, sender_pub=a_pub)
     assert r2 is None
     print(f"  Replay test: duplicate message correctly REJECTED")
 

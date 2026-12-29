@@ -13,8 +13,10 @@
 > code each per-slot seed keys a standard AEAD (AES-GCM-SIV default,
 > ChaCha20-Poly1305 optional); the wire format is
 > `version(1=0x02) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)` with
-> the 22-byte header bound as associated data, and there are no legacy
-> fallbacks. The key exchange also gained an out-of-band **safety number**
+> the 22-byte header **plus the sender's public key** bound as associated data
+> (the sender key is authenticated but not transmitted, so a packet cannot be
+> reflected back to its own sender), and there are no legacy fallbacks. The key
+> exchange also gained an out-of-band **safety number**
 > (MITM check). For the authoritative current design see `CLAUDE.md`
 > (Phases 2–4, §6, §9, §10) and `SECURITY_REVIEW.md`. The deterministic
 > keystream described below is retained only for statistical tests and the
@@ -282,7 +284,7 @@ Where:
 
 The HMAC is computed over the entire frame content (magic + length + padded plaintext). It provides:
 - **Integrity**: any bit flip in the ciphertext will cause HMAC verification to fail
-- **Authentication**: only a holder of the shared key can produce a valid AEAD tag (v2); the key exchange itself is authenticated out-of-band via the safety number
+- **Authentication**: only a holder of the shared key can produce a valid AEAD tag (v2); the sender's public key is bound into the AEAD associated data, so a captured packet cannot be reflected back to its own sender; and the key exchange itself is authenticated out-of-band via the safety number
 
 The HMAC uses constant-time comparison (`hmac.compare_digest`) to prevent timing attacks.
 
@@ -798,7 +800,7 @@ Each individual primitive (X25519, HKDF, HMAC, SHA-256) has formal security proo
 
 ### W4. No Sender Authentication
 
-The HMAC proves that the message came from someone with the session key. In a two-party protocol, this means it came from the other party. But the protocol cannot distinguish between Alice and Bob as senders --- anyone with the shared key can produce valid messages. This is acceptable for two-party use but would be a problem in a group setting.
+The HMAC proves that the message came from someone with the session key. In a two-party protocol, this means it came from the other party. But the protocol cannot distinguish between Alice and Bob as senders --- anyone with the shared key can produce valid messages. This is acceptable for two-party use but would be a problem in a group setting. (v2 update: the sender's public key is now bound into the AEAD associated data, so an external attacker cannot reflect a captured packet back to its own sender; this adds direction binding, not full cryptographic separation of the two parties to each other.)
 
 ### W5. Master Key Is a Single Point of Failure
 

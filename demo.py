@@ -243,6 +243,17 @@ def main():
     ok(f"Message 1: {r1.decode()}")
     ok(f"Message 2: {r2.decode()}")
 
+    # Test reflection resistance: a captured A->B packet bounced back to its own
+    # sender (Alice) must be rejected — the sender's identity is bound into the AAD.
+    section("PHASE 3d2 — Reflection Resistance (sender binding)")
+
+    refl_pkt = alice.encrypt(b"origin-bound message", slot_timestamp)
+    assert bob.decrypt(refl_pkt, seen_slots=set()) == b"origin-bound message"
+    ok("Legitimate Alice->Bob packet accepted by Bob")
+    reflected = alice.decrypt(refl_pkt, seen_slots=set())
+    assert reflected is None, "Reflected packet must NOT be accepted by its sender!"
+    ok("Reflected packet (Alice->Bob bounced back to Alice) correctly rejected")
+
     # =========================================================================
     # PHASE 3e: CHACHA20 BACKEND TEST
     # =========================================================================

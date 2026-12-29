@@ -203,9 +203,11 @@ def xor_bytes(data: bytes, key: bytes) -> bytes:
 # Confidentiality AND integrity come from a standard AEAD, keyed from the
 # per-slot seed. The cleartext header (version, slot timestamp, algorithm,
 # nonce) is bound to the ciphertext as associated data, so any tampering with
-# it is detected. The original (unpadded) length is carried authenticated
-# inside the AEAD plaintext so length-hiding padding can be stripped after
-# verification. One wire format only — no legacy fallbacks, no XOR+HMAC frame.
+# it is detected. The sender's public key is also bound into the AAD (but not
+# transmitted), tying each packet to its originator so it cannot be reflected
+# back to its own sender. The original (unpadded) length is carried
+# authenticated inside the AEAD plaintext so length-hiding padding can be
+# stripped after verification. One wire format only — no legacy fallbacks.
 
 PROTOCOL_VERSION = 0x02                       # wire-format version ("BABEL02")
 PAD_BUCKETS = [256, 512, 1024, 2048, 4096]    # length-hiding bucket sizes
@@ -258,10 +260,19 @@ def pad_plaintext(plaintext: bytes) -> bytes:
 
 
 def aead_seal(plaintext: bytes, session_key: bytes, slot_ts: int,
-              aead: str = DEFAULT_AEAD, pad: bool = True) -> bytes:
+              aead: str = DEFAULT_AEAD, pad: bool = True,
+              sender_pub: bytes = b"") -> bytes:
     """Encrypt-and-authenticate a message into a wire packet.
 
     Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)
+
+    The AEAD associated data is ``header || sender_pub``. ``sender_pub`` (the
+    sealer's X25519 public key) is authenticated but NOT transmitted — the
+    receiver reconstructs it from the peer key it already holds. Because the
+    session key is symmetric (identical in both directions), this identity
+    binding is what stops a captured packet from being reflected back to its own
+    sender and accepted as the peer's. With the default empty ``sender_pub`` the
+    AAD is just the header (no direction binding).
     """
     algo_byte = _AEAD_NAME_TO_BYTE.get(aead, AEAD_AESGCMSIV)
     aead = _AEAD_BYTE_TO_NAME[algo_byte]
@@ -275,16 +286,22 @@ def aead_seal(plaintext: bytes, session_key: bytes, slot_ts: int,
               + nonce)
     slot_seed = derive_slot_seed(session_key, slot_ts)
     key = derive_aead_key(slot_seed, aead)
-    ct = _aead_cipher(aead, key).encrypt(nonce, inner, header)
+    ct = _aead_cipher(aead, key).encrypt(nonce, inner, header + sender_pub)
     return header + ct
 
 
-def aead_open(packet: bytes, session_key: bytes) -> Optional[Tuple[int, bytes, bytes]]:
+def aead_open(packet: bytes, session_key: bytes,
+              sender_pub: bytes = b"") -> Optional[Tuple[int, bytes, bytes]]:
     """Verify and decrypt a wire packet.
 
     Returns (slot_ts, nonce, plaintext) on success, or None if the packet is
     malformed, the version is unknown, the algorithm is unknown, or the AEAD
-    authentication tag fails (wrong key, wrong slot, or tampering).
+    authentication tag fails (wrong key, wrong slot, tampering, or wrong sender).
+
+    ``sender_pub`` is the EXPECTED sender's public key (the peer, from the
+    receiver's point of view). It must be bound into the AAD exactly as the
+    sealer bound its own key; a packet reflected to its originator carries the
+    wrong sender key here and fails the tag.
     """
     if len(packet) < _HEADER_LEN + _TAG_LEN:
         return None
@@ -301,7 +318,7 @@ def aead_open(packet: bytes, session_key: bytes) -> Optional[Tuple[int, bytes, b
     slot_seed = derive_slot_seed(session_key, slot_ts)
     key = derive_aead_key(slot_seed, aead)
     try:
-        inner = _aead_cipher(aead, key).decrypt(nonce, ct, header)
+        inner = _aead_cipher(aead, key).decrypt(nonce, ct, header + sender_pub)
     except (InvalidTag, UnsupportedAlgorithm):
         # Auth failure, or the platform's OpenSSL lacks this AEAD — reject.
         return None
@@ -402,7 +419,7 @@ class Party:
         if self.session_key is None:
             raise RuntimeError("Call open_session before encrypt")
         return aead_seal(plaintext, self.session_key, slot_timestamp,
-                         aead=self.aead, pad=pad)
+                         aead=self.aead, pad=pad, sender_pub=self.public_key)
 
     def decrypt(self, packet: bytes, slot_timestamp: int = None,
                 seen_slots: set = None) -> Optional[bytes]:
@@ -415,7 +432,9 @@ class Party:
         """
         if self.session_key is None:
             raise RuntimeError("Call open_session before decrypt")
-        opened = aead_open(packet, self.session_key)
+        # Bind the EXPECTED sender (the peer) so a reflected packet is rejected.
+        opened = aead_open(packet, self.session_key,
+                           sender_pub=getattr(self, "_peer_public", b""))
         if opened is None:
             return None
         slot_ts, nonce, plaintext = opened

@@ -5,12 +5,12 @@ Babel Oracle Protocol — Full Operational PoC
 Complete end-to-end demonstration of the offline covert channel.
 
 Alice sends a message to Bob using:
-1. ECDH key exchange (Curve25519)
+1. ECDH key exchange (Curve25519) + safety-number MITM check
 2. HKDF hierarchical key derivation
-3. SHA-256 CTR mode OTP (zero network)
-4. Babel Index for polymorphic encoding
-5. XOR encryption (Vernam / OTP)
-6. HMAC-SHA256 integrity verification
+3. Deterministic per-slot keystream (zero network)
+4. Babel Index for polymorphic encoding (covert addressing)
+5. AEAD message encryption (AES-GCM-SIV / ChaCha20-Poly1305)
+6. Header-bound authentication (associated data)
 
 Zero network traffic. Zero infrastructure. Zero detectability.
 
@@ -81,12 +81,12 @@ def fail(msg):
 
 def main():
     banner("BABEL ORACLE PROTOCOL — FULL OPERATIONAL PoC")
-    print("  Mode .............. Offline (SHA-256 CTR)")
+    print("  Mode .............. Offline (deterministic keystream)")
     print("  Network traffic ... Zero")
-    print("  Key exchange ...... ECDH (Curve25519)")
-    print("  OTP generator ..... SHA-256 Counter Mode")
+    print("  Key exchange ...... ECDH (Curve25519) + safety number")
+    print("  Message cipher .... AEAD (AES-GCM-SIV default)")
     print("  Babel Index ....... B=2 (demo) / B=3 (medium)")
-    print("  Integrity ......... HMAC-SHA256")
+    print("  Integrity ......... AEAD tag (header-bound)")
     print()
 
     # =========================================================================
@@ -136,7 +136,7 @@ def main():
     # =========================================================================
     # PHASE 2: OTP GENERATION — SHA-256 CTR
     # =========================================================================
-    section("PHASE 2 — OTP Generation (SHA-256 Counter Mode)")
+    section("PHASE 2 — Deterministic Keystream (SHA-256 Counter Mode)")
 
     t0 = time.perf_counter()
     otp_a = alice.get_otp(slot_timestamp, 1024)
@@ -159,7 +159,7 @@ def main():
     # =========================================================================
     # PHASE 3: DIRECT ENCRYPTION (no Babel — baseline)
     # =========================================================================
-    section("PHASE 3a — Direct Encryption (XOR with OTP)")
+    section("PHASE 3a — Authenticated Encryption (AEAD)")
 
     message = "Rendez-vous demain a 14h au cafe. Apporte les documents.".encode()
     kv("Plaintext", message.decode())
@@ -177,7 +177,7 @@ def main():
     t_enc = time.perf_counter() - t0
 
     kv("Padded to", f"{padded_size} bytes (anti length-analysis)")
-    kv("Ciphertext length", f"{len(ciphertext)} bytes (padded + 7 magic + 4 len + 32 HMAC)")
+    kv("Ciphertext length", f"{len(ciphertext)} bytes (22 header + padded inner + 16 tag)")
     kv("Encryption time", f"{t_enc*1e6:.1f} us")
     hexdump(ciphertext, "Ciphertext (pure noise)")
 
@@ -206,8 +206,8 @@ def main():
     tampered = bytearray(ciphertext)
     tampered[20] ^= 0xFF  # flip one byte
     result = bob.decrypt(bytes(tampered), slot_timestamp)
-    assert result is None, "Tampered message should fail MAC!"
-    ok("HMAC integrity check: tampered message correctly rejected")
+    assert result is None, "Tampered message should fail AEAD auth!"
+    ok("AEAD tag: tampered message correctly rejected")
 
     # Test replay protection
     section("PHASE 3c — Replay Protection")
@@ -243,13 +243,24 @@ def main():
     ok(f"Message 1: {r1.decode()}")
     ok(f"Message 2: {r2.decode()}")
 
+    # Test reflection resistance: a captured A->B packet bounced back to its own
+    # sender (Alice) must be rejected — the sender's identity is bound into the AAD.
+    section("PHASE 3d2 — Reflection Resistance (sender binding)")
+
+    refl_pkt = alice.encrypt(b"origin-bound message", slot_timestamp)
+    assert bob.decrypt(refl_pkt, seen_slots=set()) == b"origin-bound message"
+    ok("Legitimate Alice->Bob packet accepted by Bob")
+    reflected = alice.decrypt(refl_pkt, seen_slots=set())
+    assert reflected is None, "Reflected packet must NOT be accepted by its sender!"
+    ok("Reflected packet (Alice->Bob bounced back to Alice) correctly rejected")
+
     # =========================================================================
     # PHASE 3e: CHACHA20 BACKEND TEST
     # =========================================================================
-    section("PHASE 3e — ChaCha20 Backend Encryption")
+    section("PHASE 3e — ChaCha20-Poly1305 AEAD")
 
-    alice_cc = Party(name="Alice-ChaCha20", backend="chacha20")
-    bob_cc = Party(name="Bob-ChaCha20", backend="chacha20")
+    alice_cc = Party(name="Alice-ChaCha20", aead="chacha20-poly1305")
+    bob_cc = Party(name="Bob-ChaCha20", aead="chacha20-poly1305")
 
     # Use same keys as Alice/Bob
     alice_cc.keypair = alice.keypair
@@ -262,7 +273,7 @@ def main():
     assert alice_cc.session_key == bob_cc.session_key
     ok("ChaCha20 parties share same session key")
 
-    cc_msg = "ChaCha20 is ~100x faster than SHA-256 CTR".encode()
+    cc_msg = "ChaCha20-Poly1305: a second AEAD option".encode()
     kv("Plaintext", cc_msg.decode())
 
     t0 = time.perf_counter()
@@ -271,20 +282,21 @@ def main():
     kv("Ciphertext length", f"{len(cc_ct)} bytes")
     kv("Encryption time", f"{t_cc_enc*1e6:.1f} us")
 
-    # Verify backend byte is 0x01 (ChaCha20)
-    assert cc_ct[16] == 0x01, "Backend byte should be 0x01 for ChaCha20"
-    ok("Backend byte = 0x01 (ChaCha20)")
+    # Verify algo byte is 0x00 (ChaCha20-Poly1305)
+    # Wire format: version(1) + slot_ts(8) + algo(1) + nonce(12) + AEAD(ct+tag)
+    assert cc_ct[9] == 0x00, "Algo byte should be 0x00 for ChaCha20-Poly1305"
+    ok("Algo byte = 0x00 (ChaCha20-Poly1305)")
 
     # Bob (ChaCha20) decrypts
     cc_recovered = bob_cc.decrypt(cc_ct, slot_timestamp)
     assert cc_recovered == cc_msg, "ChaCha20 DECRYPTION FAILED!"
     ok(f"Recovered: {cc_recovered.decode()}")
 
-    # Cross-backend: SHA-256 Bob can also decrypt ChaCha20 ciphertext
-    # (decrypt auto-detects backend from the byte)
+    # Cross-algorithm: the AES-GCM-SIV party decrypts a ChaCha20-Poly1305
+    # packet (decrypt auto-detects the algorithm from the header byte)
     cc_cross = bob.decrypt(cc_ct, slot_timestamp)
-    assert cc_cross == cc_msg, "Cross-backend decryption failed!"
-    ok("Cross-backend: SHA-256 Party decrypts ChaCha20 ciphertext (auto-detect)")
+    assert cc_cross == cc_msg, "Cross-algorithm decryption failed!"
+    ok("Cross-algorithm: AES-GCM-SIV Party decrypts ChaCha20-Poly1305 (auto-detect)")
 
     # ChaCha20 OTP speed benchmark
     cc_seed = derive_slot_seed(alice_cc.session_key, slot_timestamp + 10)
@@ -298,7 +310,7 @@ def main():
     cc_tampered = bytearray(cc_ct)
     cc_tampered[20] ^= 0xFF
     assert bob_cc.decrypt(bytes(cc_tampered), slot_timestamp) is None
-    ok("HMAC integrity check: tampered ChaCha20 ciphertext rejected")
+    ok("AEAD tag: tampered ChaCha20-Poly1305 ciphertext rejected")
 
     # =========================================================================
     # PHASE 4: BABEL INDEX — POLYMORPHIC ENCODING
@@ -352,9 +364,9 @@ def main():
     params = codec_alice.encode(ciphertext)
     t_babel_enc = time.perf_counter() - t0
 
-    kv("Babel params count", f"{len(params)} (was {len(ciphertext)} bytes)")
-    kv("Compression", f"{len(ciphertext)}B → {len(params)} params "
-       f"(ratio {len(ciphertext)/len(params):.1f}:1)")
+    kv("Babel params count", f"{len(params)} (from {len(ciphertext)} bytes)")
+    kv("Encoding (expansion)", f"{len(ciphertext)}B → {len(params)} params "
+       f"({len(params)*8/len(ciphertext):.1f}x bytes on the wire)")
     kv("Babel encode time", f"{t_babel_enc*1e6:.1f} us")
 
     # Show polymorphism: encode same ciphertext again
@@ -435,8 +447,8 @@ def main():
     kv("Ciphertext", f"{len(ct_file)} bytes")
     kv("Babel encoded", f"{len(babel_encoded)} bytes "
        f"({len(params_file)} params)")
-    kv("Ratio", f"original {len(sample_content)}B "
-       f"→ babel {len(babel_encoded)}B")
+    kv("Size on wire", f"original {len(sample_content)}B "
+       f"→ babel {len(babel_encoded)}B (expansion, not compression)")
 
     # Bob decodes
     ct_recovered = codec_bob.decode_from_bytes(babel_encoded)
@@ -452,10 +464,10 @@ def main():
     banner("PROTOCOL SUMMARY")
 
     print("  Security Properties:")
-    kv("Confidentiality", "OTP (Shannon-secure)")
-    kv("Integrity", "HMAC-SHA256")
-    kv("Key exchange", "ECDH Curve25519 (no contact)")
-    kv("Forward secrecy", "HKDF per-session + per-slot")
+    kv("Confidentiality", "AEAD (AES-GCM-SIV / ChaCha20-Poly1305)")
+    kv("Integrity + auth", "AEAD tag over header-bound AAD")
+    kv("Key exchange", "ECDH Curve25519 + safety number (MITM check)")
+    kv("Key separation", "per-session + per-slot (NOT forward secrecy)")
     kv("Polymorphism", f"~{babel_idx.stats['avg_collisions']:.0f} variants/block")
     kv("Network traffic", "ZERO (offline mode)")
 
@@ -470,7 +482,7 @@ def main():
     kv("API requests", "None (offline mode)")
     kv("Suspicious domains", "None")
     kv("Traffic patterns", "None")
-    kv("Ciphertext analysis", "Impossible (OTP)")
+    kv("Ciphertext analysis", "Indistinguishable from random")
     kv("Only remaining signal", "Steganographic transmission channel")
 
     print(f"\n{'='*W}")

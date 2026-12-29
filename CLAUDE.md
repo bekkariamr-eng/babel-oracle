@@ -6,6 +6,21 @@
 
 ---
 
+> **PROTOCOL v2 (AEAD) — READ THIS FIRST.** Message encryption was migrated
+> from a hand-rolled XOR-keystream + HMAC frame to a standard **AEAD**
+> (AES-GCM-SIV by default, ChaCha20-Poly1305 optional), and the key exchange
+> gained an out-of-band **safety number** for MITM detection. The wire format
+> is now `version(1=0x02) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)`
+> with the 22-byte header bound as associated data; the old `BABEL01`
+> MAGIC/HMAC frame and **all** legacy decrypt fallbacks were removed (one
+> format only). The deterministic per-slot keystream (SHA-256 CTR / ChaCha20)
+> is retained **only** for statistical validation and the covert-addressing
+> layer — it no longer encrypts messages. "Forward secrecy" in this document
+> means **key separation**, not true PFS. See `SECURITY_REVIEW.md` for the
+> threat model and rationale. Sections 5–11 and Phases 2–4 below reflect v2.
+
+---
+
 ## 1. Project Identity
 
 | Field | Value |
@@ -21,7 +36,7 @@
 
 ## 2. One-Paragraph Summary
 
-Two parties (Alice and Bob) exchange ECDH public keys once via any channel. From that shared secret, both independently derive identical OTP keystreams using SHA-256 in counter mode — zero network traffic required. Messages are XOR'd with the OTP (Vernam cipher / One-Time Pad), producing ciphertext indistinguishable from random noise. An optional Babel Index compresses the ciphertext by mapping byte blocks to deterministic function parameters, enabling polymorphic encoding (same message → different parameters each time). The only thing transmitted between parties is the ciphertext blob — pure noise that can travel via any steganographic micro-channel.
+Two parties (Alice and Bob) exchange ECDH public keys once via any channel, then compare a short safety number out-of-band to rule out a man-in-the-middle. From the shared secret, both independently derive identical keystreams using SHA-256 in counter mode (or ChaCha20) — zero network traffic required. Each per-slot seed keys a standard AEAD (AES-GCM-SIV by default, ChaCha20-Poly1305 optional) that encrypts and authenticates the message, with the packet header bound as associated data; the ciphertext is indistinguishable from random noise. An optional Babel Index maps ciphertext byte blocks to deterministic function parameters, enabling polymorphic covert addressing (same message → different parameters each time); it expands rather than compresses the data. The only thing transmitted between parties is the ciphertext blob — pure noise that can travel via any steganographic micro-channel.
 
 ---
 
@@ -32,6 +47,7 @@ babel-oracle/
 ├── babel_oracle.py    # Standalone interactive CLI app (single-file, all-in-one)
 ├── core.py            # Crypto primitives: ECDH, HKDF, SHA-256 CTR, XOR, Party
 ├── babel.py           # Babel Index: reverse lookup table, polymorphic codec
+├── transport.py       # Automatic transport layer: shared folder, TCP socket, Node
 ├── tests.py           # NIST SP 800-22 statistical quality tests
 ├── demo.py            # Full E2E demo script (non-interactive, prints results)
 ├── build_windows.bat  # PyInstaller build script for Windows .exe
@@ -50,6 +66,9 @@ demo.py
   ├── babel.py    (BabelConfig, BabelIndex, BabelCodec)
   └── tests.py    (run_all_tests, entropy_per_byte)
 
+transport.py
+  └── core.py     (KeyPair, Party)
+
 tests.py
   └── core.py     (SHA256_CTR_OTP)
 
@@ -57,7 +76,7 @@ babel.py
   └── (no internal imports — uses only stdlib: hashlib, struct, time, random)
 
 core.py
-  └── cryptography.hazmat  (X25519PrivateKey, X25519PublicKey, serialization, ChaCha20, Cipher)
+  └── cryptography.hazmat  (X25519, serialization, ChaCha20/Cipher [keystream], AESGCMSIV + ChaCha20Poly1305 [AEAD], InvalidTag)
 ```
 
 **Critical**: `babel_oracle.py` is a COMPLETE COPY of all logic — it duplicates `core.py` functions inline so it can be packaged as a single-file executable. If you modify crypto logic, you MUST update BOTH `core.py` AND the corresponding section in `babel_oracle.py`.
@@ -117,11 +136,11 @@ shared_secret (32 bytes, from ECDH)
 
 **Time slot**: Currently 60-second slots (`timestamp // 60 * 60`). The slot timestamp is prepended to the ciphertext (8 bytes, big-endian) so the receiver knows which slot to use for decryption.
 
-**Perfect Forward Secrecy**: Compromising `slot_seed_T` reveals nothing about `slot_seed_{T-1}` because HMAC-SHA256 is a PRF — you cannot reverse it to get the session_key.
+**Slot independence (NOT forward secrecy)**: Compromising one `slot_seed_T` reveals nothing about another `slot_seed_{T-1}` because HMAC-SHA256 is a PRF. But the whole hierarchy derives from a *static* ECDH secret: an adversary who later recovers `master_key` can recompute every session and slot key and decrypt archived traffic. This is key separation, not PFS — see §6 and SECURITY_REVIEW.md.
 
-### Phase 2: OTP Generation (SHA-256 Counter Mode / ChaCha20)
+### Phase 2: Deterministic Keystream (SHA-256 Counter Mode / ChaCha20)
 
-Two backends are available, selectable per-party via `Party(backend="sha256-ctr")` or `Party(backend="chacha20")`:
+NOTE (v2): this keystream is the offline "oracle" both parties agree on. It is used for statistical validation (NIST suite) and the covert-addressing layer — it is **NOT** the message cipher anymore; message confidentiality/integrity is the AEAD's job (Phase 3). The AEAD is selected per-party via `Party(aead="aes-gcm-siv")` or `Party(aead="chacha20-poly1305")`. Two keystream backends exist, via `get_otp_generator(seed, backend="sha256-ctr"|"chacha20")`:
 
 **Backend 1: SHA-256 CTR (default)**
 ```
@@ -156,74 +175,65 @@ slot_seed (32 bytes)
 
 **Determinism guarantee**: Both parties use the same `slot_seed` (derived from the same `session_key` and `timestamp`), so they produce bit-identical OTP streams regardless of backend. This is the core property that eliminates the need for communication.
 
-**Cross-backend compatibility**: The backend byte in the wire format (see Phase 3) allows a receiver to auto-detect which backend was used, so a SHA-256 CTR party can decrypt ChaCha20 ciphertext and vice versa.
+**Cross-algorithm compatibility**: The *algorithm* byte in the wire format (see Phase 3) tells the receiver which AEAD was used, so an AES-GCM-SIV party can decrypt a ChaCha20-Poly1305 packet and vice versa. (This byte selects the AEAD, not the keystream backend.)
 
-### Phase 3: Encryption
+### Phase 3: Encryption (AEAD)
 
 ```
 plaintext (N bytes)
     │
-    ├── pad_plaintext(plaintext)
-    │       → plaintext || os.urandom(P - N)   where P = smallest bucket ≥ N
+    ├── inner = LENGTH(4, big-endian = N) || plaintext
+    ├── inner = pad to smallest bucket ≥ len(inner)   (os.urandom fill)
     │       Buckets: [256, 512, 1024, 2048, 4096], or next 4096 multiple
     │
-    ├── frame_message(padded, session_key)
-    │       → MAGIC(7) || LENGTH(4) || padded(P) || HMAC-SHA256(32)
-    │       LENGTH stores N (original size), NOT P (padded size)
-    │       = framed (P + 43 bytes)
+    ├── slot_seed = HMAC-SHA256(session_key, be64(slot_ts))
+    ├── aead_key  = HKDF-Expand(slot_seed, "babel-aead-key-" || algo, 32)
+    ├── nonce     = os.urandom(12)                 ← per-message random nonce
+    ├── header    = VERSION(1=0x02) || slot_ts(8) || algo(1) || nonce(12)
     │
-    ├── nonce = os.urandom(16)    ← per-message random nonce
-    ├── effective_seed = HMAC-SHA256(slot_seed, nonce)
-    ├── OTP = backend(effective_seed, len=P+43)
-    │
-    └── ciphertext = framed XOR OTP
+    └── ct = AEAD(aead_key).encrypt(nonce, inner, aad=header || sender_pub)
+                                      (sender_pub = sender's pubkey, NOT sent)
 
-    packet = nonce(16) || backend_byte(1) || ciphertext(P+43)
+    packet = header(22) || ct+tag   (tag = 16 bytes)
 ```
 
-**Implementation**: `core.py` → `Party.encrypt(pad=True)`, `encrypt_data(pad=True, backend="sha256-ctr")` (in babel_oracle.py)
+**Implementation**: `core.py` → `aead_seal()` / `Party.encrypt(pad=True)`; `babel_oracle.py` → `encrypt_data(pad=True, aead="aes-gcm-siv")` (inline copy). The two MUST stay byte-compatible.
 
-**Per-message nonce**: Each encryption generates a fresh 16-byte random nonce. The nonce is mixed with the slot seed via `HMAC-SHA256(slot_seed, nonce)` to derive a unique `effective_seed` per message. This prevents OTP reuse when multiple messages are sent in the same 60-second time slot. The nonce is prepended to the packet in cleartext — it does not need to be secret, only unique.
+**AEAD**: AES-GCM-SIV (default, nonce-misuse-resistant, RFC 8452) or ChaCha20-Poly1305 (RFC 8439). The AEAD provides confidentiality AND integrity/authentication in one vetted primitive — there is no separate HMAC and no XOR of the message against a keystream.
 
-**Backend byte**: A single byte (0x00 = SHA-256 CTR, 0x01 = ChaCha20) is included in the wire format so the receiver can auto-detect which OTP backend was used. This enables cross-backend compatibility.
+**Per-message nonce**: a fresh 12-byte random nonce per message, carried in the cleartext header (it must be unique, not secret). The AEAD key is derived per `slot_ts`, so nonces only need uniqueness within a slot; with AES-GCM-SIV a repeat is not catastrophic. This removes the key/nonce-reuse hazard that would break a stream cipher if several messages share a slot.
 
-**Message padding**: Plaintext is padded to fixed bucket sizes before framing. This prevents length-based traffic analysis — the adversary sees only the bucket size. Padding uses `os.urandom` (random bytes, not zeros). The LENGTH field stores the original unpadded size, so `unframe_message` extracts only the original bytes. Padding can be disabled with `pad=False` for backward compatibility.
+**Algorithm byte**: 0x00 = ChaCha20-Poly1305, 0x01 = AES-GCM-SIV. The receiver reads it to pick the AEAD (cross-algorithm compatibility). It is authenticated because the whole header is the AEAD associated data.
 
-**MAGIC bytes**: `b"BABEL01"` (7 bytes) — used for format detection during decryption. If magic doesn't match after XOR, the decryption key is wrong.
+**Header + sender binding (AAD)**: the AEAD associated data is the 22-byte cleartext header (version, slot_ts, algo, nonce) **plus the sender's 32-byte X25519 public key** — authenticated but NOT transmitted (the receiver reconstructs it from the peer key it already holds). Tampering with any header field fails the tag (no malleable cleartext fields), and because the session key is symmetric, binding the sender's identity stops a captured packet from being reflected back to its own sender and accepted as the peer's.
 
-**HMAC coverage**: The MAC is computed over `MAGIC || LENGTH || padded_plaintext`, NOT over the ciphertext. This is encrypt-then-MAC at the frame level — the MAC is encrypted along with the plaintext, providing both integrity and authentication.
+**Message padding / length**: the original length is a 4-byte big-endian prefix INSIDE the AEAD plaintext (authenticated), then padded to a fixed bucket with `os.urandom`. After verifying the tag, the receiver reads LENGTH and strips the padding. The adversary sees only the bucket size. `pad=False` disables padding.
 
-### Phase 4: Decryption
+### Phase 4: Decryption (AEAD)
 
 ```
-packet (new format: nonce + backend + ciphertext)
+packet = VERSION(1) || slot_ts(8) || algo(1) || nonce(12) || ct+tag
     │
-    ├── Extract nonce = packet[0:16]
-    ├── Extract backend_byte = packet[16]     (0x00=sha256-ctr, 0x01=chacha20)
-    ├── ciphertext = packet[17:]
+    ├── reject if len < 22+16, or VERSION != 0x02, or algo unknown
+    ├── parse slot_ts, algo, nonce;  header = packet[0:22]
     │
-    ├── REPLAY CHECK: is "slot_ts:nonce_hex" already seen?
-    │       → YES: return None (replay rejected)
+    ├── slot_seed = HMAC-SHA256(session_key, be64(slot_ts))
+    ├── aead_key  = HKDF-Expand(slot_seed, "babel-aead-key-" || algo, 32)
     │
-    ├── slot_seed = derive_slot_seed(session_key, slot_timestamp)
-    ├── effective_seed = HMAC-SHA256(slot_seed, nonce)
-    ├── OTP = backend(effective_seed, len=len(ciphertext))
+    ├── inner = AEAD(aead_key).decrypt(nonce, ct, aad=header || peer_pub) → InvalidTag ⇒ None
+    │       (peer_pub = EXPECTED sender; wrong key/slot/tamper/reflection ⇒ fail)
     │
-    ├── framed = ciphertext XOR OTP
+    ├── LENGTH = be32(inner[:4]);  plaintext = inner[4:4+LENGTH]
     │
-    ├── unframe_message(framed, session_key):
-    │       Verify MAGIC, extract LENGTH, extract plaintext, verify HMAC
-    │
-    └── VERIFY: HMAC valid?
-            → YES: record "slot_ts:nonce_hex" as seen; return plaintext
-            → NO:  try legacy format fallback, then return None
+    └── REPLAY: if "slot_ts:nonce_hex" already seen ⇒ None
+                else record it, return plaintext
 ```
 
-**Implementation**: `core.py` → `Party.decrypt(seen_slots=set())`, `decrypt_data(peer_name, replay_log)` (in babel_oracle.py)
+**Implementation**: `core.py` → `aead_open()` / `Party.decrypt(seen_slots=set())`; `babel_oracle.py` → `decrypt_data(peer_name, replay_log)` (inline copy).
 
-**Dual-path decryption**: The decrypt function first tries the new format (nonce + backend byte + ciphertext). If `unframe_message()` returns None (MAGIC or HMAC mismatch), it falls back to legacy format (no nonce, no backend byte, raw SHA-256 CTR). This ensures backward compatibility with messages encrypted before the nonce update.
+**One format only**: all legacy/fallback decrypt paths were removed. A packet that is not valid v2 AEAD (wrong version byte, unknown algo, bad tag) returns None — there is no XOR/HMAC fallback and no "intermediate" format. Verification happens before any plaintext is produced (no Cryptographic Doom Principle).
 
-**Replay protection**: In `core.py`, `Party.decrypt()` accepts an optional `seen_slots: set`. For new-format messages, the replay key is `"slot_ts:nonce_hex"` (a string), allowing multiple messages per slot (each with a unique nonce). For legacy messages, the replay key is `int(slot_ts)`. In `babel_oracle.py`, `decrypt_data()` persists seen entries to `~/.babel-oracle/replay_log.json` with 24-hour auto-pruning via `load_replay_log()` / `save_replay_log()`. The replay log handles both legacy int entries and new string entries.
+**Replay protection**: `core.py` `Party.decrypt()` takes an optional `seen_slots: set`; the replay key is `"slot_ts:nonce_hex"`, so multiple messages per slot are allowed (each nonce unique). `babel_oracle.py` `decrypt_data()` persists seen keys per peer to `~/.babel-oracle/replay_log.json` with TTL-based auto-pruning via `load_replay_log()` / `save_replay_log()`. The `cmd_decrypt_message` CLI also retries with the previous session key to tolerate a TTL boundary.
 
 ---
 
@@ -288,19 +298,19 @@ DECODE (Bob):
 
 | Property | Status | Mechanism | Notes |
 |----------|--------|-----------|-------|
-| **Confidentiality** | STRONG | OTP via SHA-256 CTR XOR | Information-theoretic security (Shannon) IF the OTP is truly one-time. In practice, SHA-256 CTR is computationally secure (not information-theoretic) because the seed is only 32 bytes. Still, breaking it requires inverting SHA-256. |
-| **Integrity** | STRONG | HMAC-SHA256 on framed message | Constant-time comparison via `hmac.compare_digest()`. Tampered ciphertext is rejected. |
-| **Authentication** | IMPLICIT | Only someone with master_key can produce valid HMAC | No explicit sender authentication — anyone with the shared key can encrypt. For two-party use this is fine. |
-| **Forward secrecy** | STRONG | HKDF hierarchy: master → session → slot | Compromising one slot_seed doesn't reveal others. Compromising session_key reveals all slots in that session but not other sessions. Compromising master_key reveals everything — this is the root of trust. |
-| **Replay protection** | STRONG | Seen-slot tracking per peer | `core.py`: `Party.decrypt(seen_slots=set())` rejects duplicate slot timestamps. `babel_oracle.py`: `decrypt_data(peer_name, replay_log)` persists seen (peer, slot_ts) tuples to `~/.babel-oracle/replay_log.json` with 24-hour auto-pruning. |
-| **Non-attribution** | STRONG (offline) | Zero network traffic for OTP generation | In offline mode, there is no observable network behavior linked to the protocol. The only signal is the ciphertext transmission itself. |
-| **Polymorphism** | STRONG (with Babel) | Multiple params per block, random selection | Same message → different Babel params every time. Without Babel Index, the ciphertext itself changes per slot (different OTP), but the XOR structure is fixed. |
+| **Confidentiality** | STRONG | AEAD (AES-GCM-SIV / ChaCha20-Poly1305), keyed per slot | Computational security (32-byte seed), NOT a one-time pad. Rests on the AEAD plus the ECDH/HKDF key hierarchy. |
+| **Integrity** | STRONG | AEAD tag (Poly1305 / GCM) over header-bound AAD | Tampering with the ciphertext OR any cleartext header field (version, slot_ts, algo, nonce) fails the tag. Verified before any plaintext is returned. |
+| **Authentication** | IMPLICIT + DIRECTION BINDING + MITM CHECK | Only a holder of the shared key produces a valid AEAD tag; the sender's public key is bound into the AAD; a safety number authenticates the key exchange | No per-message sender signature (either party can encrypt — fine for two-party), but the sender's identity is in the AAD, so a captured packet cannot be reflected back to its own sender and accepted as the peer's. The out-of-band safety number detects a MITM on the one-time public-key swap. |
+| **Forward secrecy** | ABSENT (key separation only) | HKDF hierarchy: master → session → slot | This is key SEPARATION, not PFS. Keys are static (from a long-term ECDH secret); compromising master_key lets an adversary derive every past session/slot key and decrypt archived traffic. True PFS needs ephemeral keys deleted after use (a ratchet). See SECURITY_REVIEW.md. |
+| **Replay protection** | STRONG | Seen `(slot_ts, nonce)` tracking per peer | `core.py`: `Party.decrypt(seen_slots=set())`. `babel_oracle.py`: `decrypt_data(peer_name, replay_log)` persists seen `"slot_ts:nonce_hex"` keys per peer to `~/.babel-oracle/replay_log.json` with TTL auto-pruning. Multiple messages per slot are allowed (unique nonce each). |
+| **Non-attribution** | STRONG (offline) | Zero network traffic for keystream/AEAD | In offline mode, there is no observable network behavior linked to the protocol. The only signal is the ciphertext transmission itself. |
+| **Polymorphism** | STRONG (with Babel) | Multiple params per block, random selection | Same message → different Babel params every time. Even without Babel, each message uses a fresh nonce (and per-slot key), so the AEAD ciphertext differs every time. |
 
 ### What an Adversary CANNOT Do
 
 - **Read the message**: Requires master_key (ECDH inversion = break Curve25519)
 - **Detect the protocol** (offline mode): Zero distinguishing network traffic
-- **Forge a message**: Requires session_key for valid HMAC
+- **Forge a message**: Requires the shared key to produce a valid AEAD tag
 - **Replay a message**: Seen-slot tracking rejects duplicate packets per peer (persisted to disk with 24h auto-pruning)
 
 ### What an Adversary CAN Do
@@ -319,10 +329,13 @@ DECODE (Bob):
 |----------|------|--------|-------------|
 | HIGH | **Replay protection** | DONE | Tracks seen `"slot_ts:nonce_hex"` tuples (new format) or `int(slot_ts)` (legacy). `core.py`: `Party.decrypt(seen_slots=set())`. `babel_oracle.py`: persists to `~/.babel-oracle/replay_log.json` with 24-hour auto-pruning via `load_replay_log()` / `save_replay_log()`. |
 | HIGH | **Key file encryption** | DONE | PBKDF2HMAC (SHA-256, 600K iterations) + AES-256-GCM. `encrypt_private_key()` / `decrypt_private_key()` in `babel_oracle.py`. Encrypted identity files use `{"version": 2, "encrypted": true, "private_enc": {salt, nonce, ciphertext}}`. Old plaintext files auto-detected and loaded without passphrase. |
-| HIGH | **Message padding** | DONE | `pad_plaintext()` pads to bucket sizes `[256, 512, 1024, 2048, 4096]` with `os.urandom` fill. Messages >4096 pad to next 4096 multiple. `frame_message(pad=True)` enabled by default. LENGTH field stores original size so `unframe_message` strips padding automatically. |
-| MEDIUM | **Per-message nonce** | DONE | Each `encrypt()` generates a 16-byte random nonce, mixed with slot seed via `HMAC-SHA256(slot_seed, nonce)` to derive a unique effective seed. Eliminates OTP reuse when multiple messages are sent in the same 60-second slot. Wire format: `nonce(16) \|\| backend_byte(1) \|\| ciphertext`. Backward-compatible: decrypt falls back to legacy (no-nonce) format. |
+| HIGH | **Message padding** | DONE | `_pad_to_bucket()` pads the AEAD inner (length-prefixed plaintext) to bucket sizes `[256, 512, 1024, 2048, 4096]` with `os.urandom` fill; >4096 pads to the next 4096 multiple. The authenticated LENGTH prefix lets the receiver strip padding after the tag verifies. `pad=True` by default. |
+| HIGH | **AEAD migration** | DONE | Message encryption moved from XOR+HMAC to a standard AEAD (AES-GCM-SIV default / ChaCha20-Poly1305), keyed per slot via HKDF (info `b"babel-aead-key-<algo>"`, separated per cipher), header+sender bound as AAD. `aead_seal()`/`aead_open()` in BOTH `core.py` and `babel_oracle.py`. All legacy decrypt fallbacks removed. |
+| HIGH | **KEX authentication** | DONE | `safety_number(pub_a, pub_b)` — order-independent 256-bit SHA-256 fingerprint of both public keys, compared out-of-band to detect a MITM on the one-time key swap. CLI: "Verify peer (safety number)". |
+| HIGH | **Reflection resistance** | DONE | The sender's X25519 public key is bound into the AEAD associated data (`AAD = header \|\| sender_pub`) but NOT transmitted — the receiver reconstructs the expected sender from the peer key. Under the symmetric session key this stops a captured packet being reflected back to its own sender. `aead_seal`/`aead_open`, `Party.encrypt`/`decrypt`, `encrypt_data`/`decrypt_data` + CLI, in BOTH files. Tested in `demo.py` Phase 3d2. |
+| MEDIUM | **Per-message nonce** | DONE | Each `encrypt()` generates a fresh 12-byte random nonce carried in the AEAD header (bound as AAD), so multiple messages in one slot never reuse key+nonce. Wire format: `version(1) \|\| slot_ts(8) \|\| algo(1) \|\| nonce(12) \|\| AEAD(ct+tag)`. |
 | MEDIUM | **Session expiry** | DONE | Configurable TTL via `~/.babel-oracle/config.json` (default: 86400s = 24h). `get_session_id(ttl)` derives session ID from `time() // ttl`. `check_session_expiry()` warns when session is about to rotate. Settings menu (option 8) allows changing TTL and OTP backend. `load_sessions()` / `save_sessions()` persist session state. |
-| LOW | **ChaCha20 backend** | DONE | `ChaCha20_OTP` class in `core.py` uses `cryptography.hazmat.primitives.ciphers.algorithms.ChaCha20`. Key and nonce derived via HKDF-Expand with distinct info strings (`b"chacha20-key"`, `b"chacha20-nonce"`). ~100× faster than SHA-256 CTR (~450 MB/s vs ~3 MB/s). Stateful encryptor maintained across `generate()` calls. Backend selectable via `Party(backend="chacha20")` or settings menu. Cross-backend decrypt auto-detects from wire format byte. |
+| LOW | **ChaCha20 keystream** | DONE | `ChaCha20_OTP` in `core.py` (HKDF-derived key/nonce, distinct info strings) powers the fast deterministic keystream for stats/addressing. Message encryption instead uses an AEAD; `ChaCha20-Poly1305` is the alternate AEAD, selectable via `Party(aead="chacha20-poly1305")` or the settings menu. Cross-algorithm decrypt auto-detects from the wire algo byte. |
 | LOW | **Babel B=3 support** | DONE | `BabelConfig` now accepts `block_size=3` (16M targets, ~30s build, ~400MB memory). `BabelIndex.build()` accepts optional `progress_callback` for GUI/CLI progress reporting. |
 
 ### Remaining TODOs
@@ -336,7 +349,7 @@ DECODE (Bob):
 
 1. **ECDH for key exchange**: Curve25519 is the correct choice. Do not downgrade to RSA or DH over integers.
 2. **HKDF for derivation**: Do not replace with raw SHA-256 chaining. HKDF has formal security proofs.
-3. **XOR for encryption**: This is the Vernam cipher. Do not add AES on top — it would not improve security and would add complexity.
+3. **AEAD for message encryption** (v2 — supersedes the former "XOR only, do not add AES" rule): messages are protected with a standard AEAD (AES-GCM-SIV default, ChaCha20-Poly1305 optional), keyed per slot via HKDF, with the header bound as associated data. Do NOT revert to raw XOR + a separate HMAC frame. Raw XOR against the keystream remains only for the covert-addressing layer, never for message confidentiality.
 4. **HMAC-SHA256 for integrity**: Do not replace with CRC or plain SHA-256. HMAC provides authentication, not just integrity.
 5. **Slot timestamp in cleartext**: This is intentional. Encrypting it would require a separate key or nonce, adding complexity without security benefit.
 
@@ -435,15 +448,18 @@ class LorenzSHA:
 
 | Constant | Value | Location | Purpose |
 |----------|-------|----------|---------|
-| `MAGIC` | `b"BABEL01"` | core.py, babel_oracle.py | Message frame identifier |
+| `PROTOCOL_VERSION` | `0x02` ("BABEL02") | core.py, babel_oracle.py | Wire-format version (first byte of every packet) |
 | HKDF salt | `b"babel-oracle-v1-salt"` | core.py | Domain separation for master key derivation |
 | Master key info | `b"babel-oracle-master-key"` | core.py | HKDF-Expand info string |
 | Session key prefix | `b"babel-session-"` | core.py | Prepended to session_id for derivation |
 | Session key info | `b"session-key"` | core.py | HKDF-Expand info string |
 | ChaCha20 key info | `b"chacha20-key"` | core.py | HKDF-Expand info for ChaCha20 key derivation |
 | ChaCha20 nonce info | `b"chacha20-nonce"` | core.py | HKDF-Expand info for ChaCha20 nonce derivation |
-| Backend byte (SHA-256) | `0x00` | core.py, babel_oracle.py | Wire format backend identifier |
-| Backend byte (ChaCha20) | `0x01` | core.py, babel_oracle.py | Wire format backend identifier |
+| AEAD key info | `b"babel-aead-key-" + algo` | core.py, babel_oracle.py | HKDF-Expand info for the per-slot AEAD key (separated per cipher) |
+| Sender-identity AAD | sender's 32-byte X25519 public key | core.py, babel_oracle.py | Bound into the AEAD AAD (not transmitted) to defeat reflection |
+| Safety-number domain | `b"babel-safety-number-v1"` | core.py, babel_oracle.py | Domain separator for the MITM safety number |
+| Algo byte (ChaCha20-Poly1305) | `0x00` | core.py, babel_oracle.py | Wire-format AEAD algorithm identifier |
+| Algo byte (AES-GCM-SIV) | `0x01` | core.py, babel_oracle.py | Wire-format AEAD algorithm identifier (default) |
 | Babel domain prefix | `b"babel-index-domain-"` | babel.py | Domain separator for Babel Index |
 | Slot duration | 60 seconds (configurable) | babel_oracle.py | Time quantization for slot_seed |
 | Session TTL | 86400s default (configurable) | babel_oracle.py | Session rotation interval |
@@ -452,10 +468,9 @@ class LorenzSHA:
 | PBKDF2 iterations | 600,000 | babel_oracle.py | Key file encryption key derivation |
 | `REPLAY_MAX_AGE` | 86400 (24 hours) | babel_oracle.py | Replay log auto-pruning threshold |
 | Replay log path | `~/.babel-oracle/replay_log.json` | babel_oracle.py | Persistent replay protection state |
-| Config path | `~/.babel-oracle/config.json` | babel_oracle.py | User settings (TTL, backend) |
-| Sessions path | `~/.babel-oracle/sessions.json` | babel_oracle.py | Active session state |
+| Config path | `~/.babel-oracle/config.json` | babel_oracle.py | User settings (TTL, AEAD cipher) |
 
-**Changing any of these breaks compatibility** between existing encrypted messages and new versions. If you change them, bump the MAGIC version (e.g., `BABEL02`).
+**Changing any of these breaks compatibility** between existing encrypted messages and new versions. The v2 AEAD migration already set the wire version to `0x02`; bump `PROTOCOL_VERSION` again for any further format change.
 
 ---
 
@@ -495,30 +510,29 @@ class LorenzSHA:
 }
 ```
 
-### Encrypted Packet — New Format (binary)
+### Encrypted Packet — v2 AEAD Format (binary, the only format)
 ```
-[0:16]    nonce             16 bytes random per-message nonce (cleartext)
-[16]      backend_byte      1 byte (0x00=SHA-256 CTR, 0x01=ChaCha20)
-[17:24]   encrypted MAGIC   7 bytes (XOR'd with OTP)
-[24:28]   encrypted LENGTH  4 bytes (XOR'd with OTP) — stores ORIGINAL unpadded size
-[28:28+P] encrypted PAYLOAD P bytes (XOR'd with OTP) — padded to bucket size
-[28+P:]   encrypted HMAC    32 bytes (XOR'd with OTP)
-```
-
-P = padded size (one of 256, 512, 1024, 2048, 4096, or next 4096 multiple).
-LENGTH stores the original message size so `unframe_message` extracts exactly the original bytes.
-Total overhead: 16 (nonce) + 1 (backend) + 7 (magic) + 4 (length) + padding + 32 (HMAC).
-
-### Encrypted Packet — Legacy Format (backward compat)
-```
-[0:8]     slot_timestamp    uint64 big-endian
-[8:15]    encrypted MAGIC   7 bytes (XOR'd with OTP)
-[15:19]   encrypted LENGTH  4 bytes
-[19:19+P] encrypted PAYLOAD P bytes
-[19+P:]   encrypted HMAC    32 bytes
+[0]        VERSION           1 byte  (0x02)
+[1:9]      slot_ts           8 bytes uint64 big-endian (cleartext, authenticated)
+[9]        algo              1 byte  (0x00=ChaCha20-Poly1305, 0x01=AES-GCM-SIV)
+[10:22]    nonce             12 bytes random per-message (cleartext, authenticated)
+[22:]      AEAD ciphertext   encrypt(inner) || 16-byte tag
 ```
 
-The decrypt function auto-detects format: tries new format first (nonce+backend), falls back to legacy if HMAC verification fails.
+The AEAD associated data is `header || sender_pub` — the 22-byte cleartext header
+(`packet[0:22]`, so every cleartext field is authenticated) concatenated with the
+sender's 32-byte X25519 public key, which is authenticated but NOT transmitted
+(the receiver reconstructs it from the peer key, defeating reflection). The AEAD
+plaintext ("inner") is:
+```
+[0:4]      LENGTH            4 bytes uint32 big-endian = original message size
+[4:4+N]    plaintext         N bytes
+[4+N:P]    padding           os.urandom, up to bucket size P
+```
+P = smallest bucket ≥ (4 + N) from [256, 512, 1024, 2048, 4096], else the next
+4096 multiple. After verifying the tag, the receiver reads LENGTH and returns
+`inner[4:4+LENGTH]`. Fixed overhead: 22 (header) + 16 (tag) = 38 bytes, plus
+padding. There is NO legacy format and NO fallback path.
 
 ### Babel-Encoded Packet (binary)
 ```
@@ -552,8 +566,9 @@ When modifying the code, verify ALL of the following:
 □ Multi-message same slot: two encrypts in same slot produce different ciphertext (nonce)
 □ Multi-message same slot: both messages decrypt correctly
 □ ChaCha20 roundtrip: bob.decrypt(alice_chacha.encrypt(msg, T), T) == msg
-□ ChaCha20 backend byte: ciphertext[16] == 0x01 for ChaCha20
-□ Cross-backend: SHA-256 party decrypts ChaCha20 ciphertext (auto-detect)
+□ ChaCha20-Poly1305 algo byte: packet[9] == 0x00
+□ Cross-algorithm: AES-GCM-SIV party decrypts ChaCha20-Poly1305 packet (auto-detect)
+□ Safety number: alice.safety_number(bob_pub) == bob.safety_number(alice_pub) (order-independent)
 □ ChaCha20 tamper: tampered ChaCha20 ciphertext rejected
 □ Key encryption: save_identity(passphrase) → file has "encrypted": true, no plaintext key
 □ Key decryption: load_identity with correct passphrase returns valid key
@@ -637,13 +652,86 @@ be a separate Zeek/Suricata/XGBoost pipeline analyzing network captures.
 |------|---------------|
 | Change time slot duration | `babel_oracle.py` → `get_slot_timestamp()`, change `// 60 * 60` |
 | Change session TTL | `babel_oracle.py` → settings menu (option 8), or edit `~/.babel-oracle/config.json` |
-| Switch OTP backend | `babel_oracle.py` → settings menu (option 8), or `Party(backend="chacha20")` in `core.py` |
+| Switch AEAD cipher | `babel_oracle.py` → settings menu (option 8), or `Party(aead="chacha20-poly1305")` in `core.py` |
 | Change padding buckets | `core.py` + `babel_oracle.py` → modify `PAD_BUCKETS` list |
-| Disable padding | Pass `pad=False` to `frame_message()`, `Party.encrypt()`, or `encrypt_data()` |
+| Disable padding | Pass `pad=False` to `Party.encrypt()` / `aead_seal()` / `encrypt_data()` |
 | Change replay log TTL | `babel_oracle.py` → modify `REPLAY_MAX_AGE` (default 86400 = 24h) |
 | Change PBKDF2 iterations | `babel_oracle.py` → modify `iterations=600_000` in `encrypt_private_key()` / `decrypt_private_key()` |
 | Add Lorenz backend | Create `lorenz.py`, implement fixed-point RK4 + SHA-256 whitening, register in `get_otp_generator()` |
 | Add API oracle mode | Create `api_oracle.py`, combine with local OTP via XOR |
 | Change Babel block size | `demo.py` → `BabelConfig(block_size=3)`, increase search_space proportionally |
 | Add GUI | Use `tkinter` or `PyQt5`, import functions from `babel_oracle.py` |
-| Add network transport | Implement `StegoChannel` interface (see Extension Points above) |
+| Use shared folder transport | `transport.py` → `SharedFolderTransport(folder_path)` + `Node` |
+| Use TCP socket transport | `transport.py` → `SocketTransport(mode, host, port)` + `Node` |
+| Run transport demos | `python transport.py` → select shared folder, socket, or both |
+| Add new transport | Subclass `Transport` ABC in `transport.py` (implement send/poll/start/stop) |
+
+---
+
+## 16. Why This Project Exists — Comparison with Existing Tools
+
+### Core Distinction
+
+**Confidentiality** (Signal, TLS, PGP) = nobody can READ my message. The adversary KNOWS communication happens but can't access content.
+
+**Undetectability** (Babel Oracle) = nobody can KNOW a message exists. The adversary sees no communication at all.
+
+These are orthogonal problems. Signal solves the first. Babel Oracle solves the second.
+
+### Comparison Table
+
+| Criterion | Signal | Tor | I2P | VPN | Babel Oracle |
+|-----------|--------|-----|-----|-----|--------------|
+| Content encrypted | Yes | Yes | Yes | Yes | Yes |
+| Metadata hidden (who talks to who) | No | Partial | Partial | No | Yes |
+| Existence hidden (is there communication?) | No | No | No | No | Yes |
+| Zero infrastructure (no servers) | No (Signal servers) | No (relays) | No (routers) | No (VPN server) | Nothing |
+| Blockable by state? | Yes (IP block) | Partially (bridges) | Hard | Yes (DPI) | No |
+| Works offline | No | No | No | No | Yes |
+| Speed | 100+ Mbps | ~2 Mbps | ~500 Kbps | 100+ Mbps | ~1 Kbps stego |
+| Security audit | Extensive | Extensive | Moderate | Yes | None (research prototype) |
+| Usability | Excellent | Medium | Hard | Good | Prototype |
+
+### Where Babel Oracle Wins (4 Scenarios)
+
+1. **Journalist in authoritarian regime**: Signal/Tor/VPN all blocked. Babel has nothing to block — no servers, no protocol fingerprint.
+
+2. **Post-compromise C2**: Pentester on surveilled network. All C2 frameworks (Cobalt Strike, Havoc) generate detectable traffic. Babel offline + shared folder has zero network signature.
+
+3. **Air-gap communication**: Internet cut off (disaster, conflict). Babel offline + USB works with zero connectivity.
+
+4. **Deniability**: Signal leaves forensic traces (SQLite DB, certs). Babel with encrypted keys and deleted messages leaves only a generic Python script and an empty folder.
+
+### Where Babel Oracle Loses (Honest Constraints)
+
+1. **Bandwidth**: ~1 Kbps effective in stego mode. Not for files, only for short messages (signaling channel).
+
+2. **No audit**: Individual primitives are proven (SHA-256, ECDH, HMAC) but the composition is novel and unaudited.
+
+3. **Clock sync**: Both parties need ±30s sync. NTP solves it online, but air-gap drift is a real problem after days.
+
+4. **Bootstrap**: Initial key exchange needs some channel. Public keys aren't secret, but an adversary observing the exchange knows the parties know each other.
+
+5. **Steganographic channel**: The PoC uses a shared folder — that's file sharing, not steganography. A real covert channel needs LSB embedding, DNS timing, or similar — each with its own detection surface.
+
+### What to Say to Evaluators
+
+"Babel Oracle does not replace Signal. It solves a problem Signal doesn't solve: undetectability of the communication's existence itself. The project demonstrates feasibility of this channel class, then provides tools to detect it. The contribution is dual: offensive (protocol) and defensive (detector)."
+
+### Improvement Roadmap
+
+**Short term:**
+- Integrate `transport.py` into `babel_oracle.py` main menu
+- Add LSB PNG steganography channel (embed ciphertext in image pixels)
+- Add Lorenz-SHA backend (fixed-point chaotic system + SHA-256 whitening)
+
+**Medium term:**
+- Build the detection framework (XGBoost on 7 features: sigma(lat), sigma(lon), sigma(date), H(API), rate regularity, param entropy, cross-endpoint correlation)
+- Add DNS-based covert channel (`HMAC(K,slot).example.com` subdomains)
+- Add timing-based channel (encode bits in inter-request delays)
+
+**Long term:**
+- Port to Rust/Go for native compilation (no Python dependency)
+- Add Kyber/ML-KEM for post-quantum resistance (Curve25519 is vulnerable to Shor's algorithm)
+- GUI (tkinter or web-based)
+- Third-party security audit of the protocol composition

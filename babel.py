@@ -180,18 +180,19 @@ class BabelIndex:
 # BABEL CODEC — Encode/Decode via the Babel Index
 # =============================================================================
 
+BABEL_RAW_FLAG = 0x8000000000000000
+
+
 class BabelCodec:
     """
     High-level codec: encode arbitrary data into Babel parameters
     and decode them back.
-    
+
     Encode: data → split into B-byte blocks → lookup each in index → param list
     Decode: param list → evaluate oracle for each → concatenate → data
-    
-    Compression ratio: instead of transmitting N bytes,
-    transmit N/B parameter values (each 8 bytes).
-    For B=2: 2:1 raw compression (but parameters carry the message implicitly).
-    For B=4: 4:1 compression.
+
+    If a block has no index entry (incomplete coverage), the raw block
+    value is embedded directly with the MSB flag set as a sentinel.
     """
 
     def __init__(self, babel_index: BabelIndex):
@@ -201,7 +202,7 @@ class BabelCodec:
     def encode(self, data: bytes) -> List[int]:
         """
         Encode data into a sequence of Babel parameters.
-        Each parameter, when evaluated, produces B bytes of the original data.
+        Falls back to raw-embed (MSB-flagged) for any uncovered block.
         """
         if not self.idx.built:
             raise RuntimeError("Build the index first")
@@ -217,23 +218,25 @@ class BabelCodec:
             block = padded[i : i + self.B]
             param = self.idx.lookup(block)
             if param is None:
-                raise ValueError(
-                    f"Block {block.hex()} at offset {i} has no Babel entry. "
-                    f"Index coverage may be insufficient."
-                )
-            params.append(param)
+                raw_val = int.from_bytes(block, "big")
+                params.append(BABEL_RAW_FLAG | raw_val)
+            else:
+                params.append(param)
 
         return params
 
     def decode(self, params: List[int], original_length: int) -> bytes:
         """
         Decode a sequence of Babel parameters back to data.
-        Re-evaluates the oracle for each parameter to recover the blocks.
+        Handles both index-resolved params and raw-embedded (MSB-flagged) params.
         """
         blocks = []
         for p in params:
-            block = self.idx.resolve(p)
-            blocks.append(block)
+            if p & BABEL_RAW_FLAG:
+                raw_val = p & ~BABEL_RAW_FLAG
+                blocks.append(raw_val.to_bytes(self.B, "big"))
+            else:
+                blocks.append(self.idx.resolve(p))
         result = b"".join(blocks)
         return result[:original_length]
 

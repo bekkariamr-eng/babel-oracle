@@ -201,6 +201,9 @@ def save_identity(name: str, priv: bytes, pub: bytes, passphrase: str = None):
                 "public": base64.b64encode(pub).decode()}
     path = KEYS_DIR / f"{name}.identity.json"
     path.write_text(json.dumps(data, indent=2))
+    if sys.platform != "win32":
+        import stat
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     return path
 
 def load_identity(name: str) -> Tuple[bytes, bytes]:
@@ -244,19 +247,23 @@ def derive_session(my_priv: bytes, peer_pub: bytes, session_id: int) -> bytes:
 # ═══════════════════════════════════════════════════════════════
 
 REPLAY_LOG_PATH = KEYS_DIR / "replay_log.json"
-REPLAY_MAX_AGE = 86400  # 24 hours in seconds
+
+
+def _replay_max_age() -> int:
+    """Replay entries must survive at least as long as the session key is valid."""
+    cfg = load_config()
+    return max(86400, cfg.get("session_ttl", 86400))
 
 
 def load_replay_log() -> dict:
-    """Load replay log from disk. Prune entries older than 24 hours."""
+    """Load replay log from disk. Prune entries older than the session TTL."""
     if not REPLAY_LOG_PATH.exists():
         return {}
     try:
         log = json.loads(REPLAY_LOG_PATH.read_text())
     except (json.JSONDecodeError, IOError):
         return {}
-    # Prune old entries (supports both legacy int timestamps and new "ts:nonce_hex" strings)
-    cutoff = int(time.time()) - REPLAY_MAX_AGE
+    cutoff = int(time.time()) - _replay_max_age()
     for peer in list(log.keys()):
         kept = []
         for entry in log[peer]:
@@ -285,7 +292,7 @@ def save_replay_log(log: dict):
 
 SESSION_TTL = 86400  # Default: 24 hours
 CONFIG_PATH = KEYS_DIR / "config.json"
-SESSIONS_PATH = KEYS_DIR / "sessions.json"
+
 
 
 def load_config() -> dict:
@@ -313,40 +320,11 @@ def get_session_id(ttl: int = 86400) -> int:
     return int(time.time()) // ttl
 
 
-def load_sessions() -> dict:
-    """Load session creation timestamps."""
-    if not SESSIONS_PATH.exists():
-        return {}
-    try:
-        return json.loads(SESSIONS_PATH.read_text())
-    except (json.JSONDecodeError, IOError):
-        return {}
-
-
-def save_sessions(sessions: dict):
-    """Save session timestamps."""
-    ensure_keys_dir()
-    SESSIONS_PATH.write_text(json.dumps(sessions, indent=2))
-
-
-def check_session_expiry(my_name: str, peer_name: str, session_id: int, ttl: int) -> Tuple[bool, int]:
-    """Check if session is expired. Returns (expired, seconds_remaining)."""
-    sessions = load_sessions()
-    key = f"{min(my_name, peer_name)}_{max(my_name, peer_name)}_{session_id}"
+def check_session_expiry(ttl: int) -> int:
+    """Return seconds remaining in the current session epoch.
+    Derived directly from the clock — no stored state needed."""
     now = int(time.time())
-
-    if key not in sessions:
-        sessions[key] = {"created_at": now, "session_id": session_id}
-        save_sessions(sessions)
-        return False, ttl
-
-    created = sessions[key]["created_at"]
-    elapsed = now - created
-    remaining = ttl - elapsed
-
-    if remaining <= 0:
-        return True, 0
-    return False, remaining
+    return ttl - (now % ttl)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -372,62 +350,33 @@ def encrypt_data(plaintext: bytes, session_key: bytes, slot_ts: int,
 
 def decrypt_data(packet: bytes, session_key: bytes,
                  peer_name: str = None, replay_log: dict = None) -> Optional[bytes]:
-    """Decrypt packet. Supports new format (nonce+backend) and legacy (no nonce)."""
-    if len(packet) < 8:
+    """Decrypt packet. Expects unified format: timestamp(8) || nonce(16) || backend(1) || ciphertext."""
+    if len(packet) <= 25:
         return None
     slot_ts = struct.unpack(">Q", packet[:8])[0]
+    nonce = packet[8:24]
+    nonce_hex = nonce.hex()
+    backend_byte = packet[24]
+    ciphertext = packet[25:]
+    backend = "chacha20" if backend_byte == 0x01 else "sha256-ctr"
 
-    # Try new format: timestamp(8) || nonce(16) || backend(1) || ciphertext
-    if len(packet) > 25:
-        nonce = packet[8:24]
-        nonce_hex = nonce.hex()
-        backend_byte = packet[24]
-        ciphertext = packet[25:]
-        backend = "chacha20" if backend_byte == 0x01 else "sha256-ctr"
-
-        # Replay check (new format: "slot_ts:nonce_hex")
-        replay_key = f"{slot_ts}:{nonce_hex}"
-        if peer_name and replay_log is not None:
-            if replay_key in replay_log.get(peer_name, []):
-                return None
-
-        slot_seed = derive_slot_seed(session_key, slot_ts)
-        effective_seed = hmac.new(slot_seed, nonce, hashlib.sha256).digest()
-        otp = generate_otp(effective_seed, len(ciphertext), backend)
-        frame = xor_bytes(ciphertext, otp)
-        result = unframe_message(frame, session_key)
-
-        if result is not None:
-            if peer_name and replay_log is not None:
-                replay_log.setdefault(peer_name, []).append(replay_key)
-            return result
-
-        # If declared backend didn't work, try the other backend
-        alt_backend = "sha256-ctr" if backend == "chacha20" else "chacha20"
-        otp = generate_otp(effective_seed, len(ciphertext), alt_backend)
-        frame = xor_bytes(ciphertext, otp)
-        result = unframe_message(frame, session_key)
-
-        if result is not None:
-            if peer_name and replay_log is not None:
-                replay_log.setdefault(peer_name, []).append(replay_key)
-            return result
-
-    # Fallback: legacy format (no nonce, no backend) — timestamp(8) || ciphertext
-    ciphertext = packet[8:]
+    replay_key = f"{slot_ts}:{nonce_hex}"
     if peer_name and replay_log is not None:
-        if slot_ts in replay_log.get(peer_name, []):
+        if replay_key in replay_log.get(peer_name, []):
             return None
 
     slot_seed = derive_slot_seed(session_key, slot_ts)
-    otp = sha256_ctr_generate(slot_seed, len(ciphertext))
+    effective_seed = hmac.new(slot_seed, nonce, hashlib.sha256).digest()
+    otp = generate_otp(effective_seed, len(ciphertext), backend)
     frame = xor_bytes(ciphertext, otp)
     result = unframe_message(frame, session_key)
 
-    if result is not None and peer_name and replay_log is not None:
-        replay_log.setdefault(peer_name, []).append(slot_ts)
+    if result is not None:
+        if peer_name and replay_log is not None:
+            replay_log.setdefault(peer_name, []).append(replay_key)
+        return result
 
-    return result
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -575,17 +524,9 @@ def cmd_encrypt_message():
     session_id = get_session_id(ttl)
     session_key = derive_session(my_priv, peer_pub, session_id)
 
-    expired, remaining = check_session_expiry(my_name, peer_name, session_id, ttl)
-    if expired:
-        print(f"\n  SESSION EXPIRED! TTL: {ttl}s")
-        print(f"  A new session will start automatically.")
-        session_id = get_session_id(ttl)
-        session_key = derive_session(my_priv, peer_pub, session_id)
-        sessions = load_sessions()
-        key = f"{min(my_name, peer_name)}_{max(my_name, peer_name)}_{session_id}"
-        sessions[key] = {"created_at": int(time.time()), "session_id": session_id}
-        save_sessions(sessions)
-        print(f"  New session ID: {session_id}")
+    remaining = check_session_expiry(ttl)
+    if remaining < 120:
+        print(f"\n  WARNING: Session rotates in {remaining}s — recipient may need the next key")
     else:
         hours_left = remaining / 3600
         print(f"  Session TTL: {hours_left:.1f}h remaining")
@@ -718,19 +659,22 @@ def cmd_decrypt_message():
     t0 = time.perf_counter()
     plaintext = decrypt_data(packet, session_key,
                              peer_name=peer_name, replay_log=replay_log)
+
+    # If current session key fails, try the previous session's key
+    # (handles messages sent just before a TTL boundary)
+    if plaintext is None:
+        prev_session_id = session_id - 1
+        prev_session_key = derive_session(my_priv, peer_pub, prev_session_id)
+        plaintext = decrypt_data(packet, prev_session_key,
+                                 peer_name=peer_name, replay_log=replay_log)
     elapsed = time.perf_counter() - t0
 
     if plaintext is None:
         slot_ts = struct.unpack(">Q", packet[:8])[0] if len(packet) >= 8 else 0
         peer_entries = replay_log.get(peer_name, [])
-        # Check both new format (string) and old format (int)
-        is_replay = False
-        if len(packet) > 24:
-            nonce_hex = packet[8:24].hex()
-            replay_key = f"{slot_ts}:{nonce_hex}"
-            is_replay = replay_key in peer_entries
-        if not is_replay:
-            is_replay = slot_ts in peer_entries
+        nonce_hex = packet[8:24].hex() if len(packet) > 24 else ""
+        replay_key = f"{slot_ts}:{nonce_hex}"
+        is_replay = replay_key in peer_entries
 
         if is_replay:
             print(f"\n  REPLAY DETECTED! This message has already been received.")
@@ -830,7 +774,8 @@ def cmd_demo():
     print(f"  Bob pubkey:   {base64.b64encode(b_pub).decode()[:40]}...")
 
     # Derive shared session
-    session_id = int(time.strftime("%Y%m%d"))
+    cfg = load_config()
+    session_id = get_session_id(cfg["session_ttl"])
     sk_a = derive_session(a_priv, b_pub, session_id)
     sk_b = derive_session(b_priv, a_pub, session_id)
     assert sk_a == sk_b

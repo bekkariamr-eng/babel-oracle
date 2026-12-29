@@ -194,6 +194,11 @@ MAGIC = b"BABEL01"
 PAD_BUCKETS = [256, 512, 1024, 2048, 4096]
 
 
+def _derive_auth_key(session_key: bytes) -> bytes:
+    """Derive a dedicated authentication key from the session key (key separation)."""
+    return hkdf_expand(session_key, b"babel-auth-key", 32)
+
+
 def pad_plaintext(plaintext: bytes) -> bytes:
     """Pad plaintext to a fixed bucket size to defeat length-based analysis."""
     size = len(plaintext)
@@ -209,20 +214,22 @@ def frame_message(plaintext: bytes, session_key: bytes, pad: bool = True) -> byt
     """
     Frame a message with length + HMAC for integrity verification.
     Format: MAGIC(7) || LENGTH(4) || PLAINTEXT(N) || HMAC(32)
-    LENGTH stores the original (unpadded) size so unframe recovers exact plaintext.
+    Uses a derived auth_key for HMAC (key separation from slot derivation).
     """
+    auth_key = _derive_auth_key(session_key)
     original_length = len(plaintext)
     if pad:
         plaintext = pad_plaintext(plaintext)
     length = struct.pack(">I", original_length)
     mac_data = MAGIC + length + plaintext
-    mac = hmac.new(session_key, mac_data, hashlib.sha256).digest()
+    mac = hmac.new(auth_key, mac_data, hashlib.sha256).digest()
     return mac_data + mac
 
 
 def unframe_message(frame: bytes, session_key: bytes) -> Optional[bytes]:
     """
     Unframe and verify a message. Returns plaintext or None if MAC fails.
+    Tries derived auth_key first, then raw session_key for legacy compat.
     """
     if len(frame) < 7 + 4 + 32:
         return None
@@ -231,18 +238,23 @@ def unframe_message(frame: bytes, session_key: bytes) -> Optional[bytes]:
 
     mac_received = frame[-32:]
     mac_data = frame[:-32]
+
+    # Try derived auth_key first (new key-separated format)
+    auth_key = _derive_auth_key(session_key)
+    mac_computed = hmac.new(auth_key, mac_data, hashlib.sha256).digest()
+    if hmac.compare_digest(mac_received, mac_computed):
+        length = struct.unpack(">I", frame[7:11])[0]
+        plaintext = frame[11 : 11 + length]
+        return plaintext if len(plaintext) == length else None
+
+    # Fallback: raw session_key (legacy messages before key separation)
     mac_computed = hmac.new(session_key, mac_data, hashlib.sha256).digest()
+    if hmac.compare_digest(mac_received, mac_computed):
+        length = struct.unpack(">I", frame[7:11])[0]
+        plaintext = frame[11 : 11 + length]
+        return plaintext if len(plaintext) == length else None
 
-    if not hmac.compare_digest(mac_received, mac_computed):
-        return None
-
-    length = struct.unpack(">I", frame[7:11])[0]
-    plaintext = frame[11 : 11 + length]
-
-    if len(plaintext) != length:
-        return None
-
-    return plaintext
+    return None
 
 
 # =============================================================================
@@ -274,19 +286,22 @@ class Party:
 
     def open_session(self, session_id: int = 0):
         """Phase 1a: Derive session key."""
-        assert self.master_key is not None, "Call establish_key first"
+        if self.master_key is None:
+            raise RuntimeError("Call establish_key before open_session")
         self._session_id = session_id
         self.session_key = derive_session_key(self.master_key, session_id)
 
     def get_otp(self, slot_timestamp: int, length: int, seed_override: bytes = None) -> bytes:
         """Phase 1b: Generate OTP for a given time slot."""
-        assert self.session_key is not None, "Call open_session first"
+        if self.session_key is None:
+            raise RuntimeError("Call open_session before get_otp")
         seed = seed_override or derive_slot_seed(self.session_key, slot_timestamp)
         gen = get_otp_generator(seed, self.backend)
         return gen.generate(length)
 
     def encrypt(self, plaintext: bytes, slot_timestamp: int, pad: bool = True) -> bytes:
-        """Phase 2: Frame + encrypt with per-message nonce and backend byte."""
+        """Encrypt with embedded timestamp, per-message nonce, and backend byte.
+        Wire format: timestamp(8) || nonce(16) || backend(1) || ciphertext"""
         frame = frame_message(plaintext, self.session_key, pad=pad)
         nonce = os.urandom(16)
         seed = derive_slot_seed(self.session_key, slot_timestamp)
@@ -295,21 +310,27 @@ class Party:
         otp = gen.generate(len(frame))
         ciphertext = xor_bytes(frame, otp)
         backend_byte = b"\x01" if self.backend == "chacha20" else b"\x00"
-        return nonce + backend_byte + ciphertext
+        return struct.pack(">Q", slot_timestamp) + nonce + backend_byte + ciphertext
 
-    def decrypt(self, ciphertext: bytes, slot_timestamp: int,
+    def decrypt(self, packet: bytes, slot_timestamp: int = None,
                 seen_slots: set = None) -> Optional[bytes]:
-        """Phase 4: Decrypt + verify. Supports nonce+backend and legacy formats."""
-        # Try new format: nonce(16) || backend(1) || ciphertext
-        if len(ciphertext) > 17:
-            nonce = ciphertext[:16]
-            backend_byte = ciphertext[16]
-            ct = ciphertext[17:]
+        """Decrypt a packet. Tries three wire formats in order:
+        1. Unified: timestamp(8) + nonce(16) + backend(1) + ciphertext
+        2. Intermediate: nonce(16) + backend(1) + ciphertext (needs slot_timestamp)
+        3. Legacy: raw ciphertext (needs slot_timestamp)
+        If slot_timestamp is None, derives candidates from current time."""
+
+        # --- Format 1: unified (timestamp embedded) ---
+        if len(packet) > 25:
+            ts = struct.unpack(">Q", packet[:8])[0]
+            nonce = packet[8:24]
+            backend_byte = packet[24]
+            ct = packet[25:]
             backend = "chacha20" if backend_byte == 0x01 else "sha256-ctr"
-            replay_key = f"{slot_timestamp}:{nonce.hex()}"
+            replay_key = f"{ts}:{nonce.hex()}"
             if seen_slots is not None and replay_key in seen_slots:
                 return None
-            seed = derive_slot_seed(self.session_key, slot_timestamp)
+            seed = derive_slot_seed(self.session_key, ts)
             effective_seed = hmac.new(seed, nonce, hashlib.sha256).digest()
             gen = get_otp_generator(effective_seed, backend)
             otp = gen.generate(len(ct))
@@ -320,14 +341,46 @@ class Party:
                     seen_slots.add(replay_key)
                 return result
 
-        # Fallback: legacy format (no nonce, no backend byte)
-        if seen_slots is not None and slot_timestamp in seen_slots:
-            return None
-        seed = derive_slot_seed(self.session_key, slot_timestamp)
-        gen = SHA256_CTR_OTP(seed)
-        otp = gen.generate(len(ciphertext))
-        frame = xor_bytes(ciphertext, otp)
-        result = unframe_message(frame, self.session_key)
-        if result is not None and seen_slots is not None:
-            seen_slots.add(slot_timestamp)
-        return result
+        # Slot candidates for legacy formats
+        if slot_timestamp is not None:
+            ts_list = [slot_timestamp]
+        else:
+            cur = int(time.time()) // 60 * 60
+            ts_list = [cur + off for off in (0, -60, 60, -120, 120)]
+
+        # --- Format 2: intermediate (nonce + backend, no timestamp) ---
+        if len(packet) > 17:
+            nonce = packet[:16]
+            backend_byte = packet[16]
+            ct = packet[17:]
+            backend = "chacha20" if backend_byte == 0x01 else "sha256-ctr"
+            for ts in ts_list:
+                replay_key = f"{ts}:{nonce.hex()}"
+                if seen_slots is not None and replay_key in seen_slots:
+                    continue
+                seed = derive_slot_seed(self.session_key, ts)
+                effective_seed = hmac.new(seed, nonce, hashlib.sha256).digest()
+                gen = get_otp_generator(effective_seed, backend)
+                otp = gen.generate(len(ct))
+                frame = xor_bytes(ct, otp)
+                result = unframe_message(frame, self.session_key)
+                if result is not None:
+                    if seen_slots is not None:
+                        seen_slots.add(replay_key)
+                    return result
+
+        # --- Format 3: legacy (raw ciphertext, no nonce, no backend) ---
+        for ts in ts_list:
+            if seen_slots is not None and ts in seen_slots:
+                continue
+            seed = derive_slot_seed(self.session_key, ts)
+            gen = SHA256_CTR_OTP(seed)
+            otp = gen.generate(len(packet))
+            frame = xor_bytes(packet, otp)
+            result = unframe_message(frame, self.session_key)
+            if result is not None:
+                if seen_slots is not None:
+                    seen_slots.add(ts)
+                return result
+
+        return None

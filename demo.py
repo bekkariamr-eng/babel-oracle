@@ -272,7 +272,8 @@ def main():
     kv("Encryption time", f"{t_cc_enc*1e6:.1f} us")
 
     # Verify backend byte is 0x01 (ChaCha20)
-    assert cc_ct[16] == 0x01, "Backend byte should be 0x01 for ChaCha20"
+    # Wire format: timestamp(8) + nonce(16) + backend(1) + ciphertext
+    assert cc_ct[24] == 0x01, "Backend byte should be 0x01 for ChaCha20"
     ok("Backend byte = 0x01 (ChaCha20)")
 
     # Bob (ChaCha20) decrypts

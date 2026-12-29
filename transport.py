@@ -12,6 +12,7 @@ Author: Amr Bekkari
 """
 
 import hashlib
+import json
 import os
 import socket
 import struct
@@ -48,9 +49,14 @@ def _pkt_mask(length: int) -> bytes:
 def make_packet(pkt_type: int, payload: bytes) -> bytes:
     """
     Wrap payload with a type byte, then XOR-obfuscate with a
-    length-dependent mask so even the type byte looks random.
-    This is NOT for security (OTP handles that) — just prevents
-    trivial type fingerprinting in packet captures.
+    length-dependent mask.
+
+    WARNING — this provides ZERO security against a protocol-aware
+    adversary. The mask is deterministic from the packet length and
+    fully reversible by anyone who reads this source code. It only
+    prevents accidental type-byte pattern matching by naive DPI that
+    has no knowledge of the Babel protocol. Do NOT rely on this for
+    undetectability.
     """
     raw = bytes([pkt_type]) + payload
     mask = _pkt_mask(len(raw))
@@ -317,28 +323,34 @@ class Node:
     """
     A full protocol participant with automatic transport.
 
+    WARNING — DEVELOPMENT / DEMO USE ONLY:
+    This class broadcasts the raw ECDH public key over the transport
+    on start(). Any observer who knows the Babel protocol (or
+    reverse-engineers the 33-byte key-announce structure) can identify
+    participants and link them. This BREAKS undetectability during the
+    key exchange phase.
+
+    For operational use, exchange public keys out-of-band (QR code,
+    USB, in-person) and use Party directly with a pre-established
+    session key. The auto key exchange exists only for testing and demos.
+
     Wraps Party (from core.py) + Transport to provide:
-    - Auto identity generation/loading
     - Auto public key announcement via transport
     - Auto ECDH key exchange when peer's key arrives
     - Auto decryption of incoming messages
     - Callback-based message delivery
-
-    Usage:
-        node = Node("alice", transport, on_message=my_callback)
-        node.start()
-        # ... peer starts, keys exchange automatically ...
-        node.send_message(b"hello")
-        node.stop()
+    - File-based replay protection (survives process restart)
     """
 
     def __init__(self, name: str, transport: Transport,
                  on_message: Optional[Callable[[str, bytes], None]] = None,
-                 backend: str = "sha256-ctr"):
+                 backend: str = "sha256-ctr",
+                 replay_path: Optional[str] = None):
         self.name = name
         self.transport = transport
         self.on_message = on_message
         self.backend = backend
+        self.replay_path = replay_path
 
         # Crypto party
         self.party = Party(name=name, backend=backend)
@@ -354,6 +366,10 @@ class Node:
         self._seen_slots: set = set()
         self._received_messages: List[Tuple[str, bytes]] = []
         self._lock = threading.Lock()
+
+        # Load persisted replay state
+        if self.replay_path:
+            self._load_replay()
 
     def start(self) -> None:
         """Start the node: init transport, announce key, begin polling."""
@@ -429,8 +445,13 @@ class Node:
 
     def _handle_key_announce(self, payload: bytes) -> None:
         """Process a peer's public key announcement.
-        WARNING: unauthenticated — transport channel must be trusted or
-        keys verified out-of-band to prevent MITM."""
+
+        WARNING: This exchange is UNAUTHENTICATED and FINGERPRINTABLE.
+        An active adversary can MITM by substituting their own public key.
+        The transport channel must be trusted, or keys must be verified
+        out-of-band (e.g., compare key fingerprints in person) to prevent
+        MITM. For operational use, exchange keys via QR code or USB instead.
+        """
         try:
             peer_name, peer_pk = _decode_key_announce(payload)
         except (IndexError, ValueError):
@@ -447,39 +468,69 @@ class Node:
         # Perform ECDH key exchange
         self.party.establish_key(peer_pk)
 
-        # Open session (time-based)
-        session_id = int(time.strftime("%Y%m%d"))
+        # Open session (UTC epoch division, consistent across timezones)
+        session_id = int(time.time()) // 86400
         self.party.open_session(session_id)
 
         self.key_established.set()
 
     def _handle_encrypted(self, pkt_type: int, payload: bytes) -> None:
-        """Try to decrypt an incoming message/file."""
+        """Try to decrypt an incoming message/file.
+        Party.decrypt handles format detection and slot tolerance internally."""
         if not self.key_established.is_set():
-            return  # can't decrypt without key exchange
+            return
 
-        slot_ts = int(time.time()) // 60 * 60
-
-        # Try current slot and neighboring slots (±1 minute tolerance)
-        plaintext = None
-        for offset in (0, -60, 60):
-            result = self.party.decrypt(payload, slot_ts + offset,
-                                        seen_slots=self._seen_slots)
-            if result is not None:
-                plaintext = result
-                break
+        plaintext = self.party.decrypt(payload, seen_slots=self._seen_slots)
 
         if plaintext is None:
-            return  # not for us, or corrupted — discard silently
+            return
+
+        if self.replay_path:
+            self._save_replay()
 
         peer = self.peer_name or "unknown"
-        label = "file" if pkt_type == PKT_FILE else "message"
 
         with self._lock:
             self._received_messages.append((peer, plaintext))
 
         if self.on_message:
             self.on_message(peer, plaintext)
+
+    def _load_replay(self) -> None:
+        """Load replay state from disk, pruning entries older than 24 hours."""
+        if not self.replay_path or not os.path.exists(self.replay_path):
+            return
+        try:
+            with open(self.replay_path, "r") as f:
+                entries = json.load(f)
+        except (json.JSONDecodeError, IOError):
+            return
+        cutoff = int(time.time()) - 86400
+        for entry in entries:
+            if isinstance(entry, int):
+                if entry >= cutoff:
+                    self._seen_slots.add(entry)
+            elif isinstance(entry, str):
+                try:
+                    ts = int(entry.split(":")[0])
+                    if ts >= cutoff:
+                        self._seen_slots.add(entry)
+                except (ValueError, IndexError):
+                    pass
+
+    def _save_replay(self) -> None:
+        """Persist replay state to disk."""
+        if not self.replay_path:
+            return
+        parent = os.path.dirname(self.replay_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        serializable = [e for e in self._seen_slots if isinstance(e, (int, str))]
+        try:
+            with open(self.replay_path, "w") as f:
+                json.dump(serializable, f)
+        except IOError:
+            pass
 
 
 # =============================================================================
@@ -623,7 +674,9 @@ def demo_shared_folder():
     print("    - Random hex filenames (.bin) — looks like cache/temp artifacts")
     print("    - File contents are pure noise — no headers, no protocol signatures")
     print("    - Files appear/disappear — normal cloud sync behavior")
-    print("    - No network traffic generated — purely filesystem-based")
+    print("    - No direct network traffic — but cloud sync IS observable metadata")
+    print("    - A cloud provider can see file operations (create/delete/size)")
+    print("    - Undetectability depends on the cover story for the shared folder")
 
     # ── Cleanup ──
     alice.stop()
@@ -776,11 +829,11 @@ def demo_socket():
     _section("Step 5 — What a network observer sees")
     print("  Observer analysis:")
     print("    - TCP connection to localhost (or any IP:port)")
-    print("    - All payload bytes are pure noise — no protocol fingerprint")
-    print("    - Length-prefixed frames — similar to VPN/obfs4 traffic")
-    print("    - No TLS handshake, no HTTP headers, no identifiable protocol")
-    print("    - Content is OTP-encrypted — computationally indistinguishable")
-    print("      from random")
+    print("    - Payload bytes are noise — content is indistinguishable from random")
+    print("    - Length-prefixed frames — a DPI engine CAN fingerprint the framing")
+    print("    - No TLS handshake — which is itself unusual and fingerprintable")
+    print("    - A firewall CAN block the port — 'nothing to block' is FALSE for TCP")
+    print("    - TCP metadata (IP, port, timing, sizes) is fully observable")
 
     # ── Cleanup ──
     alice_node.stop()

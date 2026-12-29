@@ -6,6 +6,20 @@
 > what it does, how every byte is derived, why each design choice was made,
 > and where the system is strong or vulnerable.
 
+> **⚠ v2 UPDATE — message encryption is now AEAD.** The byte-level walkthrough
+> below (the parts about `effective_seed`, XOR with the OTP, the `BABEL01` MAGIC +
+> HMAC frame, `frame_message`/`unframe_message`, and the nonce+backend wire
+> format) describes the **v1** internals and is **superseded**. In the current
+> code each per-slot seed keys a standard AEAD (AES-GCM-SIV default,
+> ChaCha20-Poly1305 optional); the wire format is
+> `version(1=0x02) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)` with
+> the 22-byte header bound as associated data, and there are no legacy
+> fallbacks. The key exchange also gained an out-of-band **safety number**
+> (MITM check). For the authoritative current design see `CLAUDE.md`
+> (Phases 2–4, §6, §9, §10) and `SECURITY_REVIEW.md`. The deterministic
+> keystream described below is retained only for statistical tests and the
+> covert-addressing layer.
+
 ---
 
 ## Table of Contents
@@ -268,7 +282,7 @@ Where:
 
 The HMAC is computed over the entire frame content (magic + length + padded plaintext). It provides:
 - **Integrity**: any bit flip in the ciphertext will cause HMAC verification to fail
-- **Authentication**: only someone with the session key can produce a valid HMAC
+- **Authentication**: only a holder of the shared key can produce a valid AEAD tag (v2); the key exchange itself is authenticated out-of-band via the safety number
 
 The HMAC uses constant-time comparison (`hmac.compare_digest`) to prevent timing attacks.
 
@@ -282,7 +296,7 @@ OTP             = backend(effective_seed, length=len(frame))
 ciphertext      = frame XOR OTP
 ```
 
-The XOR operation is the Vernam cipher. When the OTP is truly random and used only once, this provides information-theoretic security (Shannon's theorem). In practice, the OTP is pseudo-random (derived from SHA-256 or ChaCha20), so the security is computational --- breaking it requires inverting SHA-256 or ChaCha20.
+In v1 the message was XOR'd with the keystream (Vernam cipher), which — were the keystream a truly random one-time pad — would give information-theoretic security (Shannon). It is not: the keystream is pseudo-random from a 32-byte seed, so the security was always computational. **v2 replaces this XOR+HMAC frame with a standard AEAD** (AES-GCM-SIV / ChaCha20-Poly1305) that provides confidentiality and integrity together; security remains computational and rests on the AEAD plus the ECDH/HKDF hierarchy.
 
 ### Step 4: Packet Assembly
 
@@ -702,7 +716,7 @@ Offset  Size  Field            Description
 | ChaCha20 | RFC 8439 | OTP generation (stream cipher) | 256-bit |
 | AES-256-GCM | NIST SP 800-38D | Key file encryption | 256-bit |
 | PBKDF2 | RFC 2898 | Passphrase key derivation | Configurable (600K iterations) |
-| XOR | Vernam cipher | Encryption | Information-theoretic (if OTP is truly random) |
+| AEAD (v2) | AES-GCM-SIV / ChaCha20-Poly1305 | Encryption + integrity | Computational (replaces the v1 XOR/Vernam row) |
 
 Every primitive is individually well-studied and widely deployed. The novel contribution is their composition into a zero-traffic covert channel.
 
@@ -716,7 +730,7 @@ After the initial key exchange, the protocol generates no network traffic. Both 
 
 ### S2. Ciphertext Is Indistinguishable from Random Noise
 
-The OTP output passes NIST SP 800-22 statistical tests (frequency, runs, block frequency, serial correlation, byte distribution, Shannon entropy >= 7.99 bits/byte). The ciphertext has no headers, no magic bytes, no structure. It is computationally indistinguishable from random data.
+The keystream passes NIST SP 800-22 statistical tests (frequency, runs, block frequency, serial correlation, byte distribution, Shannon entropy >= 7.99 bits/byte), and the AEAD ciphertext body is computationally indistinguishable from random data. NOTE (v2): the packet now carries a 22-byte cleartext header (version, slot_ts, algo, nonce) — the version byte (0x02) and timestamp are structured, so a raw packet is no longer header-free. The covert-addressing (Babel) or steganographic layer is what removes that fingerprint on the wire.
 
 ### S3. Strong Forward Secrecy
 

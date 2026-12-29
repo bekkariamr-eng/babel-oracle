@@ -9,11 +9,11 @@
 ╚══════════════════════════════════════════════════════════════╝
 
 Standalone offline covert channel using:
-  - ECDH Curve25519 key exchange
+  - ECDH Curve25519 key exchange (+ safety-number MITM check)
   - HKDF hierarchical key derivation
-  - SHA-256 Counter Mode OTP (zero network)
-  - XOR encryption (Vernam / information-theoretic security)
-  - HMAC-SHA256 integrity verification
+  - Deterministic per-slot keystream (zero network)
+  - AEAD message encryption (AES-GCM-SIV / ChaCha20-Poly1305)
+  - Header-bound authentication (associated data)
 """
 
 import hashlib
@@ -39,7 +39,10 @@ try:
     )
     from cryptography.hazmat.primitives import serialization, hashes
     from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.ciphers.aead import (
+        AESGCM, AESGCMSIV, ChaCha20Poly1305,
+    )
+    from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 except ImportError:
     print("\n  FATAL: 'cryptography' package is required.")
     print("  Install it with: pip install cryptography")
@@ -97,40 +100,112 @@ def generate_otp(seed: bytes, length: int, backend: str = "sha256-ctr") -> bytes
 def xor_bytes(a: bytes, b: bytes) -> bytes:
     return bytes(x ^ y for x, y in zip(a, b))
 
-MAGIC = b"BABEL01"
-PAD_BUCKETS = [256, 512, 1024, 2048, 4096]
+PROTOCOL_VERSION = 0x02                       # wire-format version ("BABEL02")
+PAD_BUCKETS = [256, 512, 1024, 2048, 4096]    # length-hiding bucket sizes
+
+AEAD_CHACHA20POLY1305 = 0x00
+AEAD_AESGCMSIV = 0x01
+DEFAULT_AEAD = "aes-gcm-siv"
+
+_AEAD_NAME_TO_BYTE = {
+    "chacha20-poly1305": AEAD_CHACHA20POLY1305,
+    "aes-gcm-siv": AEAD_AESGCMSIV,
+}
+_AEAD_BYTE_TO_NAME = {v: k for k, v in _AEAD_NAME_TO_BYTE.items()}
+
+_HEADER_LEN = 1 + 8 + 1 + 12    # version || slot_ts || algo || nonce(12)
+_NONCE_LEN = 12
+_TAG_LEN = 16
+
+
+def _aead_cipher(name: str, key: bytes):
+    if name == "chacha20-poly1305":
+        return ChaCha20Poly1305(key)
+    if name == "aes-gcm-siv":
+        return AESGCMSIV(key)
+    raise ValueError(f"Unknown AEAD algorithm: {name}")
+
+
+def derive_aead_key(slot_seed: bytes, aead: str) -> bytes:
+    """Derive a dedicated 32-byte AEAD key from the slot seed, bound to the
+    algorithm name — key separation across sessions, slots AND ciphers."""
+    return hkdf_expand(slot_seed, b"babel-aead-key-" + aead.encode(), 32)
+
+
+def _pad_to_bucket(data: bytes) -> bytes:
+    """Pad `data` up to the next fixed bucket size (defeats length analysis)."""
+    size = len(data)
+    for bucket in PAD_BUCKETS:
+        if size <= bucket:
+            return data + os.urandom(bucket - size)
+    target = ((size + 4095) // 4096) * 4096
+    return data + os.urandom(target - size)
 
 
 def pad_plaintext(plaintext: bytes) -> bytes:
-    """Pad plaintext to a fixed bucket size to defeat length-based analysis."""
-    size = len(plaintext)
-    for bucket in PAD_BUCKETS:
-        if size <= bucket:
-            return plaintext + os.urandom(bucket - size)
-    target = ((size + 4095) // 4096) * 4096
-    return plaintext + os.urandom(target - size)
+    """Backward-compatible alias for _pad_to_bucket."""
+    return _pad_to_bucket(plaintext)
 
 
-def frame_message(plaintext: bytes, session_key: bytes, pad: bool = True) -> bytes:
-    original_length = len(plaintext)
+def aead_seal(plaintext: bytes, session_key: bytes, slot_ts: int,
+              aead: str = DEFAULT_AEAD, pad: bool = True) -> bytes:
+    """Encrypt-and-authenticate a message into a wire packet.
+    Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)."""
+    algo_byte = _AEAD_NAME_TO_BYTE.get(aead, AEAD_AESGCMSIV)
+    aead = _AEAD_BYTE_TO_NAME[algo_byte]
+    inner = struct.pack(">I", len(plaintext)) + plaintext
     if pad:
-        plaintext = pad_plaintext(plaintext)
-    length = struct.pack(">I", original_length)
-    mac_data = MAGIC + length + plaintext
-    mac = hmac.new(session_key, mac_data, hashlib.sha256).digest()
-    return mac_data + mac
+        inner = _pad_to_bucket(inner)
+    nonce = os.urandom(_NONCE_LEN)
+    header = (struct.pack(">B", PROTOCOL_VERSION)
+              + struct.pack(">Q", slot_ts)
+              + struct.pack(">B", algo_byte)
+              + nonce)
+    slot_seed = derive_slot_seed(session_key, slot_ts)
+    key = derive_aead_key(slot_seed, aead)
+    ct = _aead_cipher(aead, key).encrypt(nonce, inner, header)
+    return header + ct
 
-def unframe_message(frame: bytes, session_key: bytes) -> Optional[bytes]:
-    if len(frame) < 43 or frame[:7] != MAGIC:
+
+def aead_open(packet: bytes, session_key: bytes):
+    """Verify and decrypt a wire packet.
+    Returns (slot_ts, nonce, plaintext) or None on malformed/auth failure."""
+    if len(packet) < _HEADER_LEN + _TAG_LEN:
         return None
-    mac_received = frame[-32:]
-    mac_data = frame[:-32]
-    mac_computed = hmac.new(session_key, mac_data, hashlib.sha256).digest()
-    if not hmac.compare_digest(mac_received, mac_computed):
+    if packet[0] != PROTOCOL_VERSION:
         return None
-    length = struct.unpack(">I", frame[7:11])[0]
-    plaintext = frame[11:11 + length]
-    return plaintext if len(plaintext) == length else None
+    slot_ts = struct.unpack(">Q", packet[1:9])[0]
+    algo_byte = packet[9]
+    nonce = packet[10:22]
+    ct = packet[22:]
+    aead = _AEAD_BYTE_TO_NAME.get(algo_byte)
+    if aead is None:
+        return None
+    header = packet[:_HEADER_LEN]
+    slot_seed = derive_slot_seed(session_key, slot_ts)
+    key = derive_aead_key(slot_seed, aead)
+    try:
+        inner = _aead_cipher(aead, key).decrypt(nonce, ct, header)
+    except (InvalidTag, UnsupportedAlgorithm):
+        # Auth failure, or the platform's OpenSSL lacks this AEAD — reject.
+        return None
+    if len(inner) < 4:
+        return None
+    length = struct.unpack(">I", inner[:4])[0]
+    plaintext = inner[4:4 + length]
+    if len(plaintext) != length:
+        return None
+    return slot_ts, nonce, plaintext
+
+
+def safety_number(pub_a: bytes, pub_b: bytes) -> str:
+    """Order-independent fingerprint of two public keys for MITM detection.
+    Both parties compute the SAME value; compare it over an authenticated
+    out-of-band channel (voice, in person) before trusting the key exchange."""
+    lo, hi = sorted([pub_a, pub_b])
+    digest = hashlib.sha256(b"babel-safety-number-v1" + lo + hi).hexdigest().upper()
+    # Full 256-bit digest (8 groups of 8 hex) → ~128-bit collision resistance.
+    return " ".join(digest[i:i + 8] for i in range(0, 64, 8))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -222,6 +297,16 @@ def load_identity(name: str) -> Tuple[bytes, bytes]:
 
     return base64.b64decode(data["private"]), base64.b64decode(data["public"])
 
+
+def load_identity_public(name: str) -> bytes:
+    """Read only the (cleartext) public key of an identity — no passphrase."""
+    path = KEYS_DIR / f"{name}.identity.json"
+    if not path.exists():
+        raise FileNotFoundError(f"Identity '{name}' not found at {path}")
+    data = json.loads(path.read_text())
+    return base64.b64decode(data["public"])
+
+
 def save_peer_key(peer_name: str, pub: bytes):
     ensure_keys_dir()
     data = {"name": peer_name, "public": base64.b64encode(pub).decode()}
@@ -250,9 +335,12 @@ REPLAY_LOG_PATH = KEYS_DIR / "replay_log.json"
 
 
 def _replay_max_age() -> int:
-    """Replay entries must survive at least as long as the session key is valid."""
+    """Replay entries must outlive the FULL decrypt window. cmd_decrypt_message
+    also retries with the PREVIOUS session key, so a packet stays decryptable for
+    up to ~2x the TTL; pruning sooner would let a stale packet replay after its
+    entry is gone but while the prev-session key still accepts it."""
     cfg = load_config()
-    return max(86400, cfg.get("session_ttl", 86400))
+    return 2 * max(86400, cfg.get("session_ttl", 86400))
 
 
 def load_replay_log() -> dict:
@@ -297,7 +385,7 @@ CONFIG_PATH = KEYS_DIR / "config.json"
 
 def load_config() -> dict:
     """Load config from disk. Returns defaults if not found."""
-    defaults = {"session_ttl": SESSION_TTL, "otp_backend": "sha256-ctr"}
+    defaults = {"session_ttl": SESSION_TTL, "aead": DEFAULT_AEAD}
     if not CONFIG_PATH.exists():
         return defaults
     try:
@@ -336,47 +424,26 @@ def get_slot_timestamp() -> int:
     return int(time.time()) // 60 * 60
 
 def encrypt_data(plaintext: bytes, session_key: bytes, slot_ts: int,
-                 pad: bool = True, backend: str = "sha256-ctr") -> bytes:
-    """Encrypt plaintext with per-message nonce and backend indicator."""
-    frame = frame_message(plaintext, session_key, pad=pad)
-    nonce = os.urandom(16)
-    slot_seed = derive_slot_seed(session_key, slot_ts)
-    effective_seed = hmac.new(slot_seed, nonce, hashlib.sha256).digest()
-    otp = generate_otp(effective_seed, len(frame), backend)
-    ciphertext = xor_bytes(frame, otp)
-    backend_byte = b"\x01" if backend == "chacha20" else b"\x00"
-    # Packet: timestamp(8) || nonce(16) || backend(1) || ciphertext
-    return struct.pack(">Q", slot_ts) + nonce + backend_byte + ciphertext
+                 pad: bool = True, aead: str = DEFAULT_AEAD) -> bytes:
+    """Authenticated-encrypt plaintext into a wire packet.
+    Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag)."""
+    return aead_seal(plaintext, session_key, slot_ts, aead=aead, pad=pad)
+
 
 def decrypt_data(packet: bytes, session_key: bytes,
                  peer_name: str = None, replay_log: dict = None) -> Optional[bytes]:
-    """Decrypt packet. Expects unified format: timestamp(8) || nonce(16) || backend(1) || ciphertext."""
-    if len(packet) <= 25:
+    """Verify-and-decrypt a wire packet. Returns plaintext, or None on auth
+    failure / replay. One format only — no legacy fallback."""
+    opened = aead_open(packet, session_key)
+    if opened is None:
         return None
-    slot_ts = struct.unpack(">Q", packet[:8])[0]
-    nonce = packet[8:24]
-    nonce_hex = nonce.hex()
-    backend_byte = packet[24]
-    ciphertext = packet[25:]
-    backend = "chacha20" if backend_byte == 0x01 else "sha256-ctr"
-
-    replay_key = f"{slot_ts}:{nonce_hex}"
+    slot_ts, nonce, plaintext = opened
+    replay_key = f"{slot_ts}:{nonce.hex()}"
     if peer_name and replay_log is not None:
         if replay_key in replay_log.get(peer_name, []):
             return None
-
-    slot_seed = derive_slot_seed(session_key, slot_ts)
-    effective_seed = hmac.new(slot_seed, nonce, hashlib.sha256).digest()
-    otp = generate_otp(effective_seed, len(ciphertext), backend)
-    frame = xor_bytes(ciphertext, otp)
-    result = unframe_message(frame, session_key)
-
-    if result is not None:
-        if peer_name and replay_log is not None:
-            replay_log.setdefault(peer_name, []).append(replay_key)
-        return result
-
-    return None
+        replay_log.setdefault(peer_name, []).append(replay_key)
+    return plaintext
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -503,6 +570,29 @@ def cmd_import_peer():
     path = save_peer_key(peer_name, pub)
     print(f"\n  Peer '{peer_name}' imported!")
     print(f"  Saved to: {path}")
+    print(f"  Next: run 'Verify peer (safety number)' to rule out a MITM.")
+    pause()
+
+
+def cmd_verify_peer():
+    header("VERIFY PEER (SAFETY NUMBER)")
+    print("  The safety number is a fingerprint of BOTH public keys.")
+    print("  Compare it with your peer over an authenticated channel")
+    print("  (phone call, in person). If it matches on both sides, no")
+    print("  attacker substituted keys during the exchange.\n")
+    my_name = input("  Your identity name: ").strip().lower()
+    peer_name = input("  Peer name: ").strip().lower()
+    try:
+        my_pub = load_identity_public(my_name)
+        peer_pub = load_peer_key(peer_name)
+    except FileNotFoundError as e:
+        print(f"\n  Error: {e}")
+        pause()
+        return
+    sn = safety_number(my_pub, peer_pub)
+    print(f"\n  Safety number for {my_name} <-> {peer_name}:\n")
+    print(f"      {sn}\n")
+    print("  Read it aloud to your peer and confirm it matches theirs.")
     pause()
 
 
@@ -532,7 +622,7 @@ def cmd_encrypt_message():
         print(f"  Session TTL: {hours_left:.1f}h remaining")
 
     slot_ts = get_slot_timestamp()
-    backend = cfg.get("otp_backend", "sha256-ctr")
+    aead = cfg.get("aead", DEFAULT_AEAD)
 
     print(f"\n  Session ID: {session_id}")
     print(f"  Time slot:  {slot_ts} ({time.strftime('%H:%M UTC', time.gmtime(slot_ts))})")
@@ -563,13 +653,13 @@ def cmd_encrypt_message():
         padded_size = ((padded_size + 4095) // 4096) * 4096
 
     t0 = time.perf_counter()
-    packet = encrypt_data(plaintext, session_key, slot_ts, backend=backend)
+    packet = encrypt_data(plaintext, session_key, slot_ts, aead=aead)
     elapsed = time.perf_counter() - t0
 
     encoded = base64.b64encode(packet).decode()
 
     print(f"\n  Encrypted in {elapsed*1e6:.0f} us")
-    print(f"  OTP backend: {backend}")
+    print(f"  AEAD cipher: {aead}")
     print(f"  Plaintext:   {len(plaintext)} bytes")
     print(f"  Padded to:   {padded_size} bytes")
     print(f"  Ciphertext:  {len(packet)} bytes")
@@ -608,7 +698,7 @@ def cmd_encrypt_message():
     else:
         print(f"  [!] Could not auto-copy. Please select and copy manually.")
 
-    ent = entropy_per_byte(packet[8:])  # skip timestamp header
+    ent = entropy_per_byte(packet[22:])  # skip cleartext header
     print(f"\n  Entropy: {ent:.2f} bits/byte (ciphertext is indistinguishable from noise)")
     pause()
 
@@ -670,9 +760,9 @@ def cmd_decrypt_message():
     elapsed = time.perf_counter() - t0
 
     if plaintext is None:
-        slot_ts = struct.unpack(">Q", packet[:8])[0] if len(packet) >= 8 else 0
+        slot_ts = struct.unpack(">Q", packet[1:9])[0] if len(packet) >= 9 else 0
         peer_entries = replay_log.get(peer_name, [])
-        nonce_hex = packet[8:24].hex() if len(packet) > 24 else ""
+        nonce_hex = packet[10:22].hex() if len(packet) >= 22 else ""
         replay_key = f"{slot_ts}:{nonce_hex}"
         is_replay = replay_key in peer_entries
 
@@ -737,24 +827,29 @@ def cmd_show_info():
     print("""
   The Babel Oracle Protocol enables covert communication with:
 
-  ZERO network traffic    — OTP generated locally via SHA-256 CTR
+  ZERO network traffic    — keystream derived locally, no servers
   ZERO infrastructure     — no servers, no domains, no accounts
   ZERO direct contact     — after initial key exchange, parties
                             never communicate again
-  PERFECT secrecy         — One-Time Pad (Shannon's theorem)
-  FORWARD secrecy         — unique key per time slot (HKDF)
-  INTEGRITY               — HMAC-SHA256 on every message
+  CONFIDENTIALITY         — AEAD (AES-GCM-SIV / ChaCha20-Poly1305)
+  INTEGRITY + AUTH        — AEAD tag over header-bound associated data
+  KEY SEPARATION          — distinct key per session and per time slot
+  MITM CHECK              — compare the safety number out-of-band
 
   HOW IT WORKS:
-  1. Alice and Bob exchange ECDH public keys (once)
+  1. Alice and Bob exchange ECDH public keys (once), then compare
+     their safety number over an authenticated channel (anti-MITM)
   2. Both derive identical master key → session key → slot seed
-  3. SHA-256(slot_seed || counter) generates identical OTP streams
-  4. Message XOR OTP = ciphertext (indistinguishable from noise)
+  3. The slot seed keys an AEAD (AES-GCM-SIV by default)
+  4. AEAD(message) = ciphertext + tag (indistinguishable from noise)
   5. Ciphertext transmitted via any channel (copy-paste, USB, etc.)
-  6. Receiver generates same OTP, XORs back → original message
+  6. Receiver derives the same slot key, verifies the tag, decrypts
 
   The ciphertext looks like random noise. Even with full network
   capture, an adversary cannot determine that communication occurred.
+  NOTE: this is computational security, not a true one-time pad, and
+  "forward secrecy" here means key separation — a compromised master
+  key still exposes past traffic. See SECURITY_REVIEW.md.
 
   Keys stored in: """ + str(KEYS_DIR) + """
     """)
@@ -840,15 +935,15 @@ def cmd_demo():
 
 
 def cmd_configure():
-    """Interactive settings menu for session TTL and OTP backend."""
+    """Interactive settings menu for session TTL and AEAD cipher."""
     header("CONFIGURATION")
     cfg = load_config()
     print(f"  Current settings:")
     print(f"    Session TTL: {cfg['session_ttl']}s ({cfg['session_ttl']/3600:.1f} hours)")
-    print(f"    OTP backend: {cfg['otp_backend']}")
+    print(f"    AEAD cipher: {cfg['aead']}")
     print()
 
-    choice = input("  [1] Change session TTL  [2] Change OTP backend  [3] Back\n  > ").strip()
+    choice = input("  [1] Change session TTL  [2] Change AEAD cipher  [3] Back\n  > ").strip()
     if choice == "1":
         try:
             ttl = int(input("  New TTL in seconds (e.g., 3600 for 1h, 86400 for 24h): "))
@@ -861,14 +956,14 @@ def cmd_configure():
         except ValueError:
             print("  Invalid number.")
     elif choice == "2":
-        print("  [1] sha256-ctr (default)  [2] chacha20")
+        print("  [1] aes-gcm-siv (default)  [2] chacha20-poly1305")
         bc = input("  > ").strip()
         if bc == "2":
-            cfg["otp_backend"] = "chacha20"
+            cfg["aead"] = "chacha20-poly1305"
         else:
-            cfg["otp_backend"] = "sha256-ctr"
+            cfg["aead"] = "aes-gcm-siv"
         save_config(cfg)
-        print(f"  OTP backend set to: {cfg['otp_backend']}")
+        print(f"  AEAD cipher set to: {cfg['aead']}")
     pause()
 
 
@@ -887,6 +982,7 @@ def main():
             "Statistical quality tests (NIST)",
             "Protocol information",
             "Configure settings",
+            "Verify peer (safety number)",
             "Exit",
         ])
 
@@ -907,6 +1003,8 @@ def main():
         elif choice == 8:
             cmd_configure()
         elif choice == 9:
+            cmd_verify_peer()
+        elif choice == 10:
             print("\n  Goodbye.\n")
             sys.exit(0)
 

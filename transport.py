@@ -25,7 +25,7 @@ from typing import Callable, List, Optional, Tuple
 # Add project root
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from core import KeyPair, Party
+from core import KeyPair, Party, DEFAULT_AEAD
 
 
 # =============================================================================
@@ -344,16 +344,16 @@ class Node:
 
     def __init__(self, name: str, transport: Transport,
                  on_message: Optional[Callable[[str, bytes], None]] = None,
-                 backend: str = "sha256-ctr",
+                 aead: str = DEFAULT_AEAD,
                  replay_path: Optional[str] = None):
         self.name = name
         self.transport = transport
         self.on_message = on_message
-        self.backend = backend
+        self.aead = aead
         self.replay_path = replay_path
 
         # Crypto party
-        self.party = Party(name=name, backend=backend)
+        self.party = Party(name=name, aead=aead)
 
         # Peer tracking
         self.peer_name: Optional[str] = None
@@ -589,8 +589,8 @@ def demo_shared_folder():
     alice = Node("alice", transport_alice, on_message=alice_callback)
     bob = Node("bob", transport_bob, on_message=bob_callback)
 
-    _kv("Alice backend", alice.backend)
-    _kv("Bob backend", bob.backend)
+    _kv("Alice AEAD", alice.aead)
+    _kv("Bob AEAD", bob.aead)
 
     # ── Step 2: Start nodes (auto key exchange) ──
     _section("Step 2 — Start nodes (auto key exchange)")

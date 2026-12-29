@@ -1,0 +1,26 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller build artifacts
+build/
+dist/
+*.manifest
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime data (identity keys, messages, replay log live in ~/.babel-oracle)
+*.babel
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Scratch / working files
+.pr-body.md

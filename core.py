@@ -371,6 +371,7 @@ class Party:
     session_key: Optional[bytes] = None
     _session_id: int = 0
     aead: str = DEFAULT_AEAD
+    _peer_public: Optional[bytes] = None   # set by establish_key; bound into AAD
 
     @property
     def public_key(self) -> bytes:
@@ -384,7 +385,7 @@ class Party:
 
     def safety_number(self, peer_public: bytes = None) -> str:
         """Fingerprint of this party's and the peer's public keys (MITM check)."""
-        peer = peer_public or getattr(self, "_peer_public", None)
+        peer = peer_public or self._peer_public
         if peer is None:
             raise RuntimeError("Call establish_key or pass peer_public")
         return safety_number(self.public_key, peer)
@@ -432,9 +433,10 @@ class Party:
         """
         if self.session_key is None:
             raise RuntimeError("Call open_session before decrypt")
+        if self._peer_public is None:
+            raise RuntimeError("Call establish_key before decrypt")
         # Bind the EXPECTED sender (the peer) so a reflected packet is rejected.
-        opened = aead_open(packet, self.session_key,
-                           sender_pub=getattr(self, "_peer_public", b""))
+        opened = aead_open(packet, self.session_key, sender_pub=self._peer_public)
         if opened is None:
             return None
         slot_ts, nonce, plaintext = opened

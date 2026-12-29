@@ -438,6 +438,9 @@ def encrypt_data(plaintext: bytes, session_key: bytes, slot_ts: int,
     Packet: version(1) || slot_ts(8) || algo(1) || nonce(12) || AEAD(ct+tag).
     Pass sender_pub (the sender's public key) to bind sender identity into the
     AAD and defeat reflection."""
+    if not sender_pub:
+        raise ValueError("encrypt_data requires sender_pub (the sender's public "
+                         "key) to bind sender identity and defeat reflection")
     return aead_seal(plaintext, session_key, slot_ts, aead=aead, pad=pad,
                      sender_pub=sender_pub)
 
@@ -448,6 +451,9 @@ def decrypt_data(packet: bytes, session_key: bytes,
     """Verify-and-decrypt a wire packet. Returns plaintext, or None on auth
     failure / replay. One format only — no legacy fallback. Pass sender_pub (the
     EXPECTED sender = the peer's public key) to reject reflected packets."""
+    if not sender_pub:
+        raise ValueError("decrypt_data requires sender_pub (the EXPECTED sender's "
+                         "public key) to reject reflected packets")
     opened = aead_open(packet, session_key, sender_pub=sender_pub)
     if opened is None:
         return None
@@ -938,6 +944,11 @@ def cmd_demo():
     r2 = decrypt_data(packet, sk_b, peer_name="alice", replay_log=replay_log, sender_pub=a_pub)
     assert r2 is None
     print(f"  Replay test: duplicate message correctly REJECTED")
+
+    # Reflection test: the same packet opened as if from a different sender
+    # (b_pub instead of a_pub) is rejected — sender identity is bound into the AAD.
+    assert decrypt_data(packet, sk_b, sender_pub=b_pub) is None
+    print(f"  Reflection test: packet opened as the wrong sender REJECTED")
 
     # OTP quality
     seed = derive_slot_seed(sk_a, slot)
